@@ -1,5 +1,5 @@
 {
-  "_comment": "Spotlight Now continuous daily driver configuration (renamed from Trendline Now 2026-11-24). Read by trendline/driver.sh and trendline/healthcheck.sh. Tunables only — no secrets here.",
+  "_comment": "Spotlight Now continuous daily driver configuration (renamed from Trendline Now 2026-11-24). Read by trendline/driver.sh and trendline/healthcheck.sh. Tunables only \u2014 no secrets here.",
   "dotnet_root": "/home/hatch/.dotnet",
   "driver_log": "/home/hatch/workspace/goals/daily-trending-news-video-channel/hidden_files/trendline-driver.log",
   "goal_dir": "/home/hatch/workspace/goals/daily-trending-news-video-channel",
@@ -12,7 +12,7 @@
     "render_log_silence_warn_minutes": 10
   },
   "laptop": {
-    "_comment": "Automatic laptop renders (2026-11-23): Rishi's Windows laptop (Hawkeye) is the ONLY renderer — the VM does code + orchestration only, never a render. enabled=false until the first live link test passes (Tailscale join approved + OpenSSH Server + VM public key in authorized_keys, then trendline/laptop-render.sh test). vm_render_fallback_enabled=false keeps the old VM render path OFF even while laptop mode is off, so the driver never silently renders on the VM while the link is being set up.",
+    "_comment": "Automatic laptop renders (2026-11-23): Rishi's Windows laptop (Hawkeye) is the ONLY renderer \u2014 the VM does code + orchestration only, never a render. enabled=false until the first live link test passes (Tailscale join approved + OpenSSH Server + VM public key in authorized_keys, then trendline/laptop-render.sh test). vm_render_fallback_enabled=false keeps the old VM render path OFF even while laptop mode is off, so the driver never silently renders on the VM while the link is being set up.",
     "enabled": true,
     "host": "hawkeye",
     "identity": "/home/hatch/.ssh/id_ed25519_trendline",
@@ -35,6 +35,7 @@
       "vertical_targets": [
         "youtube",
         "instagram",
+        "threads",
         "facebook",
         "tiktok",
         "instagram_story",
@@ -45,7 +46,7 @@
   "protected_job": "job-20261121-085638",
   "protected_job_note": "Video #1, owned by the build subagent (intro/outro + TTS + art + assemble). The driver must NEVER touch this job directory. The loop is gated (state.json .paused=true) until video #1 finishes and Rishi reviews it.",
   "queue_policy": {
-    "_comment": "One video at a time, continuously. A completed video is recorded in state.json .completed and the next video starts on the next tick. NOTHING uploads automatically — sidecars are Approved:false and the uploader only touches approved videos. Rishi reviews each video before it is approved for upload.",
+    "_comment": "One video at a time, continuously. A completed video is recorded in state.json .completed and the next video starts on the next tick. NOTHING uploads automatically \u2014 sidecars are Approved:false and the uploader only touches approved videos. Rishi reviews each video before it is approved for upload.",
     "fps": 30,
     "post_narration_hold_seconds": 1.5,
     "vertical_max_seconds": 85
@@ -67,7 +68,7 @@
   "scene_art_provider_env": "cloudflare",
   "script_provider_env": "pool-helper",
   "services": {
-    "_comment": "Reachability probes (L15: a 401/403 from the unauthenticated probe means the endpoint is reachable and auth is required — a note, not a warning; a 429/500 or connection failure is still reported as unreachable). No quota is burned and no quota is checked: no quota endpoint reports remaining quota (see B31 note in the uploader).",
+    "_comment": "Reachability probes (L15: a 401/403 from the unauthenticated probe means the endpoint is reachable and auth is required \u2014 a note, not a warning; a 429/500 or connection failure is still reported as unreachable). No quota is burned and no quota is checked: no quota endpoint reports remaining quota (see B31 note in the uploader).",
     "azure_tts": {
       "ping_url": "https://eastus.api.cognitive.microsoft.com/sts/v1.0/issueToken"
     },
@@ -95,5 +96,5 @@
   "videogen_dll": "bin/Release/net8.0/VideoGen.dll",
   "videos_dir": "/home/hatch/workspace/BroadcastContentAutomation/videos",
   "work_dir": "/home/hatch/workspace/BroadcastContentAutomation/work",
-  "_deprecated": "prep_env was removed 2026-11-22 (fix sequence #2 ITEM 6, B10): driver.sh never read it, so editing it had zero effect. The live overrides are the GIGGLE_ScriptProvider / GIGGLE_SceneArtProvider exports in trendline/driver.sh. script_provider_env and scene_art_provider_env below are likewise documentation-only — no script reads them; keep them in sync with the driver.sh export by hand."
+  "_deprecated": "prep_env was removed 2026-11-22 (fix sequence #2 ITEM 6, B10): driver.sh never read it, so editing it had zero effect. The live overrides are the GIGGLE_ScriptProvider / GIGGLE_SceneArtProvider exports in trendline/driver.sh. script_provider_env and scene_art_provider_env below are likewise documentation-only \u2014 no script reads them; keep them in sync with the driver.sh export by hand."
 }

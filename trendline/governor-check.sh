@@ -29,8 +29,10 @@ fi
 
 # may-start prints one JSON line; the human reason goes to stderr via
 # the governor's log prefix, and the driver logs the denial itself.
+# Extra args after may-start are forwarded (e.g. --short for a
+# Short-first prep, which skips the daily long-form video cap).
 if [ "${1:-}" = "may-start" ]; then
-  OUT=$(python3 "$GOVERNOR" video-may-start 2>"$DIR/.governor-check.err")
+  OUT=$(python3 "$GOVERNOR" video-may-start "${@:2}" 2>"$DIR/.governor-check.err")
   RC=$?
   if [ $RC -ne 0 ]; then
     REASON=$(printf '%s' "$OUT" | python3 -c "import json,sys; print(json.load(sys.stdin).get('reason',''))" 2>/dev/null || echo "governor denied")

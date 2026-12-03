@@ -274,6 +274,13 @@ abandon_current() { # $1 = reason
 job_dir() { # $1 = job id (profile is always trendlinenow)
   echo "$REPO/work/trendlinenow/$1"
 }
+# Short-first (playbook #3, Rishi 2026-11-28): a breaking-news Short is not
+# a long-form video and must not consume the daily video cap. A short-first
+# job carries a `short-first` marker file in its job dir (written by
+# VideoGen --prep --short-first at job creation).
+is_short_first_job() { # $1 = job id
+  [ -f "$(job_dir "$1")/short-first" ]
+}
 # prep_complete: 0 if script.json + every scene has its audio and visual.
 # A "visual" scene (chart/table/callout) is drawn by Remotion from its
 # VisualSpec at assemble time — nothing on disk — so it counts as complete
@@ -825,14 +832,20 @@ if [ -z "$JOB_ID" ] && [ "$PHASE" = "prep" ] && [ -n "$STEP_LOG" ] && [ -f "$STE
     # L40: the JSON result used to be discarded and stderr never reached
     # the driver log, so a successful recording (and the prep-counting
     # behaviour behind it) was invisible. Capture and log the result line.
-    GOV_STARTED_OUT=$("$TRENDLINE/governor-check.sh" video-started --job "$EXTRACTED_JOB" 2>&1)
-    GOV_STARTED_RC=$?
-    # Collapse to one log line (stdout JSON + stderr log line, if both).
-    GOV_STARTED_ONE_LINE=$(printf '%s' "$GOV_STARTED_OUT" | tr '\n' ' ' | sed 's/  */ /g')
-    if [ "$GOV_STARTED_RC" -ne 0 ]; then
-      log "governor: video-started recording failed for $EXTRACTED_JOB (rc $GOV_STARTED_RC, output: $GOV_STARTED_ONE_LINE) (continuing)"
+    # Short-first (playbook #3): a breaking-news Short never consumes the
+    # daily long-form slot — skip video-started entirely for it.
+    if is_short_first_job "$EXTRACTED_JOB"; then
+      log "governor: short-first job $EXTRACTED_JOB — a Short, not a long-form; not counted against the daily video cap"
     else
-      log "governor: video-started result for $EXTRACTED_JOB: $GOV_STARTED_ONE_LINE"
+      GOV_STARTED_OUT=$("$TRENDLINE/governor-check.sh" video-started --job "$EXTRACTED_JOB" 2>&1)
+      GOV_STARTED_RC=$?
+      # Collapse to one log line (stdout JSON + stderr log line, if both).
+      GOV_STARTED_ONE_LINE=$(printf '%s' "$GOV_STARTED_OUT" | tr '\n' ' ' | sed 's/  */ /g')
+      if [ "$GOV_STARTED_RC" -ne 0 ]; then
+        log "governor: video-started recording failed for $EXTRACTED_JOB (rc $GOV_STARTED_RC, output: $GOV_STARTED_ONE_LINE) (continuing)"
+      else
+        log "governor: video-started result for $EXTRACTED_JOB: $GOV_STARTED_ONE_LINE"
+      fi
     fi
   fi
 fi

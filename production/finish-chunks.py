@@ -22,14 +22,19 @@ chunks via production/render-chunks.sh instead of one --assemble invocation:
   5. Landscape only: build the 1280x720 thumbnail, preferring
      script.Scenes[0].LandscapeImagePath (same as --assemble), then
      scene00-art.png / scene00-art-landscape.png, then a frame extracted
-     from the finished landscape.
+     from the finished landscape. Vertical only: build the designed
+     1080x1920 thumbnail from the star art (scene00-art.png) with 1-3
+     hook words from the title; a missing thumbnail never blocks the
+     finish, but a missing star art fails the vertical start-frame
+     check (see 7).
   6. Write the sidecar JSON (Approved False) exactly as --assemble does:
      vertical title is the plain script title (Text.Fit to 100, no
      " #Shorts" suffix — YouTube auto-detects Shorts from the vertical
      format), description is the ReelsCaption rebuilt with the
      canonical hashtags from the long-form Description, plus the
-     #Shorts marker; caption overrides for IG/FB/TikTok use the
-     canonical captions; landscape title as-is, description + chapters
+     #Shorts marker; caption overrides for IG/FB/TikTok/Threads use the
+     canonical captions; Tags always carry the brand BaseTags first
+     (TrendlineNowProfile.BaseTags); landscape title as-is, description + chapters
      (long-form only, <=12, first 0:00, first-sentence labels) +
      CommentPrompt, thumbnail path. Targets/MadeForKids come from
      production/config.json.
@@ -48,7 +53,6 @@ are ready to be finished). Exits non-zero if the checked thing is missing
 or invalid.
 """
 import argparse
-from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
@@ -57,6 +61,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
+import unicodedata
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -208,6 +214,29 @@ def trim_tags(tags):
         kept.append(tag)
         total += cost
     return kept
+
+
+# Brand BaseTags — the same list as TrendlineNowProfile.BaseTags
+# (VideoGen/TrendlineNowProfile.cs). Re-applied at sidecar-write time
+# (not trusted from script["Tags"]): a panel hand-edit that stripped
+# them used to ship a video without them (the last 4 shipped videos
+# lack them). The finish context carries no profile BaseTags, so the
+# list is hardcoded here with its source named — do not invent
+# different tags.
+BASE_TAGS = ["spotlight now", "bollywood", "hollywood", "celebrity news"]
+
+
+def apply_base_tags(tags):
+    """Prepend the brand BaseTags to a tag list, de-duplicated
+    case-insensitively and normalized (lowercase, trimmed)."""
+    seen, out = set(), []
+    for tag in list(BASE_TAGS) + list(tags or []):
+        t = (tag or "").strip().lower()
+        if not t or t in seen:
+            continue
+        seen.add(t)
+        out.append(t)
+    return out
 
 
 # Chapter rules (fix #8 port, mirroring VideoGen/Program.cs
@@ -398,6 +427,26 @@ def canonical_hashtags(description):
     return best
 
 
+def _cut_at_boundary(text, room):
+    """Cut text to <= room characters at the last sentence/clause
+    boundary at or before room — the last ".", "!", "?", ",", ";",
+    "—" or space — so a caption is never truncated mid-word or
+    mid-phrase. The boundary punctuation is kept ("...today." stays a
+    complete sentence); a space boundary cuts before the space.
+    Returns "" when no boundary exists within room."""
+    if len(text) <= room:
+        return text
+    best = -1
+    for i, ch in enumerate(text[:room]):
+        if ch in ".!?,;\u2014 ":
+            best = i
+    if best < 0:
+        return ""
+    if text[best] == " ":
+        return text[:best].rstrip()
+    return text[:best + 1].rstrip()
+
+
 def with_canonical_hashtags(caption, canonical, max_hashtags, max_length):
     """Rebuild a caption with the canonical hashtags: strip only the
     TRAILING hashtags the model put in, append up to max_hashtags
@@ -408,12 +457,17 @@ def with_canonical_hashtags(caption, canonical, max_hashtags, max_length):
     left exactly as the model wrote it. Inline hashtags are part of the
     caption text and are kept ("Watch #GTA6 gameplay now" keeps #GTA6) —
     the old regex stripped every hashtag anywhere in the caption (R6).
-    Mirrors Program.cs WithCanonicalHashtags."""
+    When the text does not fit in the room the tags leave, it is cut at
+    a sentence/clause boundary (see _cut_at_boundary), never mid-word;
+    when even a boundary cut would keep less than half the room — i.e.
+    the cut would gut the caption — the least-specific (last) hashtag
+    is dropped instead and the fit retried, until the text fits or the
+    tags run out. Mirrors Program.cs WithCanonicalHashtags."""
     if not canonical:
         return fit(caption or "", max_length)
     text = re.sub(r"(\s+#[\w]+)+\s*$", "", caption or "")
     text = re.sub(r"\s{2,}", " ", text).strip()
-    tags = canonical[:max_hashtags]
+    tags = list(canonical[:max_hashtags])
     if not tags:
         return fit(text, max_length)
     tag_str = " ".join(tags)
@@ -424,170 +478,32 @@ def with_canonical_hashtags(caption, canonical, max_hashtags, max_length):
     min_caption_text_room = 20
     if room < min_caption_text_room:
         return fit(text, max_length)
-    fitted = fit(text, room, ellipsis="")
-    return f"{fitted} {tag_str}".strip()
+    while tags:
+        tag_str = " ".join(tags)
+        room = max_length - len(tag_str) - 1
+        if len(text) <= room:
+            return f"{text} {tag_str}".strip()
+        cut = _cut_at_boundary(text, room)
+        # Use the boundary cut when it keeps a useful amount of the
+        # caption (at least half the room); otherwise free room by
+        # dropping the least-specific (last) hashtag and retry.
+        if cut and len(cut) * 2 >= room:
+            return f"{cut} {tag_str}".strip()
+        tags = tags[:-1]
+    # No tags left and the caption alone still exceeds max_length: cut
+    # it at a boundary, falling back to a word-boundary fit when no
+    # boundary survives.
+    cut = _cut_at_boundary(text, max_length)
+    if cut and len(cut) * 2 >= max_length:
+        return cut
+    return fit(text, max_length)
 
 
-# Second Short (fix #5 rework, 2026-11-27): payoff cut ASSEMBLED from
-# the job's own assets — NOT cut from the landscape final.
-#
-# CORRECTION (verified by the Drake one-off build, 2026-11-27 18:35 EST):
-# there is NO full-length vertical master in this pipeline. The vertical
-# render only ever covers the main Short itself (76.1s, scenes 0-6 on
-# Drake); chunks-vertical/vertical-joined.mp4 IS the Short, not a 458s
-# video. The previous implementation cut the payoff from the LANDSCAPE
-# final and verticalized it with a blurred pillarbox — that shipped
-# landscape-framed, caption-baked footage in a vertical Short. The cut
-# is now assembled the way the Drake one-off did it (see
-# ~/workspace/tmp/drake-short2-fixed/build-short2.py, read-only):
-# per-scene segments (zoompan on the scene's portrait art + its
-# narration mp3), concatenated, plus the outro/end card cut from the
-# Short itself (the vertical final being finished), with the music bed
-# mixed under the scenes and ASS captions burned in. No re-render, no
-# new images, no new TTS. The driver finishes vertical BEFORE
-# landscape again (the landscape-final dependency is gone).
-SHORT2_MAX_SECONDS = 59.5
-SHORT2_MIN_SECONDS = 30
-SHORT2_HOLD_HOURS = 12  # Rishi 2026-11-27: PublishAfterUtc = finish + 12h,
-# a FALLBACK hold only. Cadence (Rishi 2026-11-27 18:19 EST): uploads
-# alternate every 12h — long-form + main Short together, 2nd Short 12h
-# later — so the GOVERNING hold is measured from the main Short going
-# live, and the uploader anchors it off the sibling main Short's YouTube
-# publication time when that exists. The finish can only stamp its own
-# time, so finish + 12h stands in until the uploader re-anchors it.
-
-
-def _is_closing_cta(narration):
-    """True when a scene's narration is only a follow/subscribe prompt or
-    the closing comment question — a CTA, not a story beat. The payoff
-    window must open on a hook and end on a story beat, never on the CTA:
-    a cut that ends "Follow @spotlightnowofficial..." / "What is your
-    favourite moment? Tell us in the comments below." is an outro, not a
-    payoff. Detects the follow prompt by its opening words and the
-    closing question by a "?" that sends the viewer to the comments."""
-    text = (narration or "").strip()
-    if not text:
-        return False
-    low = text.lower()
-    if low.startswith("follow @"):
-        return True
-    if "?" in text and "comment" in low:
-        return True
-    return False
-
-
-def select_payoff_scenes(scene_durations, outro_seconds, main_last_scene,
-                         narrations=None):
-    """The payoff window for the 2nd Short: a contiguous run of scenes
-    near the END of the video, strictly after the main Short's last
-    scene (zero overlap — the same predicate as
-    SecondShortOverlapsMainShort), whose total (sum of the scenes'
-    durationInSeconds + outroSeconds) is in [30, 59.5]s.
-    Returns (scene_indices, None), or (None, reason) when no window
-    satisfies all constraints. Pure: no ffmpeg, no files.
-    `scene_durations` is the per-scene durationInSeconds list from the
-    landscape props, in script order (the landscape props hold ALL
-    scenes); `outro_seconds` is the outroSeconds from the VERTICAL
-    props (the Short's own outro, which closes the cut);
-    `main_last_scene` is (number of scenes in the vertical props) - 1.
-    `narrations` (optional, script order) lets the rule skip trailing
-    closing/CTA scenes: the walk starts at the last NON-CTA scene, so
-    the window opens on a hook and ends on a story beat instead of
-    ending on the follow prompt / closing question. Without narrations
-    the walk starts at the last scene as-is.
-    Rule, in order: (1) skip trailing closing/CTA scenes; (2) walk
-    backwards from there, accumulating scenes while the total stays
-    <= 59.5s — the walk prefers the payoff stretch NEAREST THE END;
-    (3) the window must total >= 30s, else there is no cut (a later
-    boundary can never help: scenes only add time, and the walk
-    already took every scene back to the main Short)."""
-    if not scene_durations:
-        return (None, "no scenes in the landscape props")
-    if outro_seconds is None or outro_seconds <= 0:
-        return (None, f"outro is {outro_seconds}s — no outro to close the cut with")
-    n = len(scene_durations)
-    if main_last_scene >= n - 1:
-        return (None, f"main Short already covers scenes 0..{main_last_scene} of {n} — no scene is left for a payoff cut")
-    end = n - 1
-    if narrations is not None:
-        while end > main_last_scene and end < len(narrations) and _is_closing_cta(narrations[end]):
-            end -= 1
-        if end <= main_last_scene:
-            return (None, "every scene after the main Short is a closing/CTA scene — no story beat left for a payoff cut")
-    total = float(outro_seconds)
-    chosen = []
-    i = end
-    while i > main_last_scene:
-        d = float(scene_durations[i])
-        if total + d > SHORT2_MAX_SECONDS:
-            break
-        chosen.append(i)
-        total += d
-        i -= 1
-    if not chosen:
-        return (None, f"no payoff window: scene {end} alone ({float(scene_durations[end]):.2f}s) + outro ({float(outro_seconds):.2f}s) already exceeds {SHORT2_MAX_SECONDS}s")
-    chosen.reverse()
-    if total < SHORT2_MIN_SECONDS:
-        return (None, f"payoff window scenes {chosen[0]}..{chosen[-1]} is only {total:.2f}s (<{SHORT2_MIN_SECONDS}s) even taking every scene after the main Short")
-    return (chosen, None)
-
-
-def scene_composition_durations(starts, fps, outro_seconds):
-    """Per-scene COMPOSITION durations in seconds from chunk_ranges'
-    scene_starts output: starts[i+1] - starts[i] (a scene's slot in the
-    composition is its duration minus one shared transition, tf/fps).
-    The last scene runs to total_frames/fps minus the outro: its slot
-    is starts[n] - starts[n-1] less the outro frames
-    (round(outro_seconds*fps)), matching the SRT writer's outro_start.
-    `starts` has n+1 entries with starts[n] == total_frames. Returns a
-    list of n durations, rounded to 3 decimals (the ffmpeg -t values).
-    Where the starts math is ambiguous, the props' durationInSeconds
-    is the fallback — callers use these durations for the segment
-    encodes and log them."""
-    n = len(starts) - 1
-    if n <= 0:
-        return []
-    outro_frames = round(float(outro_seconds or 0) * fps)
-    durations = []
-    for i in range(n):
-        if i == n - 1:
-            d = (starts[n] - starts[i] - outro_frames) / fps
-        else:
-            d = (starts[i + 1] - starts[i]) / fps
-        durations.append(round(d, 3))
-    return durations
-
-
-def missing_short2_assets(job, scene_indices):
-    """Scene art / narration files missing — or empty — for the given
-    scenes. Returns the list of missing paths ([] means the cut can be
-    built with no holes). A cut is never shipped with a hole in it: one
-    missing file skips the whole 2nd Short."""
-    missing = []
-    for i in scene_indices:
-        for name in (f"scene{i:02d}-art.png", f"scene{i:02d}.mp3"):
-            path = os.path.join(job, name)
-            if not os.path.exists(path) or os.path.getsize(path) == 0:
-                missing.append(path)
-    return missing
-
-
-def find_music_bed(job, *candidates):
-    """Resolve the music-bed path from the props: an absolute path, a
-    path relative to the job dir, or a bare filename in the job dir
-    (the props carry "tense-newsroom-02.mp3", which lives in the job
-    dir). Returns the path, or None when no candidate exists on disk."""
-    for cand in candidates:
-        if not cand:
-            continue
-        if os.path.isabs(cand) and os.path.exists(cand):
-            return cand
-        p = os.path.join(job, cand)
-        if os.path.exists(p):
-            return p
-        if os.path.exists(cand):
-            return os.path.abspath(cand)
-    return None
+# One Short only (Rishi 2026-11-29): only the MAIN Short is produced
+# (the opening hook cut). The 2nd Short — a payoff cut assembled from
+# the job's own assets, with its own title/thumbnail and a 06:00
+# Toronto next-morning publish hold — was removed: no second Short
+# is assembled, titled, thumbnailed, or written to a sidecar.
 
 
 def _ass_time(t):
@@ -597,277 +513,908 @@ def _ass_time(t):
     return f"{h}:{m:02d}:{s:05.2f}"
 
 
-def build_short2_ass(narrations, durations):
-    """ASS captions for the assembled 2nd Short, exactly like the Drake
-    one-off: cumulative word-reveal, 4-word chunks, timed evenly across
-    each scene's window. `narrations`/`durations` are aligned lists for
-    the payoff scenes; windows are cumulative from 0. Captions cover
-    the scenes portion only — the outro carries its own on-screen card.
-    DejaVu Sans 52, bottom-center, as in the one-off. Pure: no ffmpeg,
-    no files."""
-    events = []
-    offset = 0.0
-    for narration, dur in zip(narrations, durations):
-        words = (narration or "").split()
-        if words:
-            chunks = [words[j:j + 4] for j in range(0, len(words), 4)]
-            count = len(chunks)
-            for k in range(count):
-                start = offset + (k / count) * dur
-                end = offset + ((k + 1) / count) * dur if k < count - 1 else offset + dur
-                shown = " ".join(words[:(k + 1) * 4])
-                events.append((start, end, shown))
-        offset += dur
-    ass = """[Script Info]
-ScriptType: v4.00+
-PlayResX: 1080
-PlayResY: 1920
-ScaledBorderAndShadow: yes
-
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Cap,DejaVu Sans,52,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,2.5,0,2,60,60,170,1
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
-    for start, end, text in events:
-        ass += f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Cap,,0,0,0,,{text}\n"
-    return ass
+def _ahash_bits(px):
+    """Pure half of the 8x8 average hash: 64 grayscale pixel values ->
+    a 64-bit int with a 1 wherever the pixel is above the mean. Kept
+    separate so the bit math is unit-testable without ffmpeg."""
+    avg = sum(px) / len(px)
+    bits = 0
+    for i, p in enumerate(px):
+        if p > avg:
+            bits |= 1 << i
+    return bits
 
 
-def assemble_second_short(job, job_id, scene_indices, comp_durations,
-                          narrations, outro_seconds, short_duration,
-                          short_path, music_path, music_volume, fps,
-                          short2_path):
-    """Assemble the 2nd Short from the job's own assets (the Drake
-    one-off's stages, in production form). Returns
-    (duration_seconds, None) on success, (None, reason) on failure.
-    Bonus-only: never raises, every ffmpeg step is check=False, and a
-    failed cut is discarded — the caller logs the reason with the job
-    id and ships the main Short only.
-    Stages: A — per-scene segments (zoompan on sceneNN-art.png +
-    sceneNN.mp3, duration = the scene's composition duration); B —
-    concat the scene segments (stream copy); C — outro cut from the
-    Short itself (`short_path`, the vertical final being finished) at
-    (short_duration - outro_seconds), re-encoded; D — concat scenes +
-    outro; E/F — mix the music bed under the SCENES portion only
-    (volume + fade-out in the last 2s of the scenes; no bed when the
-    file is missing), burn the ASS captions, final encode libx264
-    medium crf 20 yuv420p AAC, and loudness-normalize the final audio
-    (loudnorm I=-14:TP=-1.5:LRA=11, linear=true) so the cut matches
-    the pipeline's -14 LUFS target (the one-off did not do this).
-    All intermediates go to the system temp dir (TMPDIR), never the
-    watch dir; the final cut lands at `short2_path`. No SRT for the
-    cut (burned-in captions are already in the picture)."""
-    tmpdir = tempfile.mkdtemp(prefix="short2-")
+def _ahash_8x8(path):
+    """8x8 average hash of an image file, via ffmpeg (no PIL dependency:
+    the finish step must not grow a new one). Returns a 64-bit int, or
+    None when ffmpeg cannot read the file. Used by the start-frame check:
+    the Short's frame 0 must be the star art, and the QualityGate's
+    near-duplicate threshold (aHash distance <= 12) separates a match
+    (0-2, measured live on the Taylor/Ariana main Shorts) from a
+    different image (31-37, the 2nd Shorts' FLUX/Pexels openings)."""
     try:
-        # Stage A: per-scene segments.
-        seg_files = []
-        for idx, dur in zip(scene_indices, comp_durations):
-            if dur is None or dur <= 0:
-                return (None, f"scene {idx} has no usable composition duration ({dur})")
-            seg = os.path.join(tmpdir, f"seg{idx:02d}.mp4")
-            seg_files.append(seg)
-            frames = int(round(dur * fps))
-            r = run(["ffmpeg", "-v", "error", "-y",
-                     "-loop", "1", "-framerate", str(fps), "-i",
-                     os.path.join(job, f"scene{idx:02d}-art.png"),
-                     "-i", os.path.join(job, f"scene{idx:02d}.mp3"),
-                     "-filter_complex",
-                     f"[0:v]zoompan=z='1+0.10*on/{frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1920:fps={fps},format=yuv420p[v];"
-                     f"[1:a]apad,atrim=0:{dur}[a]",
-                     "-map", "[v]", "-map", "[a]", "-t", str(dur),
-                     "-c:v", "libx264", "-preset", "medium", "-crf", "20",
-                     "-c:a", "aac", "-b:a", "160k", seg],
-                    check=False)
-            if r.returncode != 0:
-                return (None, f"scene {idx} segment ffmpeg failed (exit {r.returncode})")
-        # Stage B: concat the scene segments (stream copy).
-        scenes_list = os.path.join(tmpdir, "concat-scenes.txt")
-        atomic_write(scenes_list, "".join(f"file '{s}'\n" for s in seg_files))
-        scenes_mp4 = os.path.join(tmpdir, "scenes.mp4")
-        r = run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0",
-                 "-i", scenes_list, "-c", "copy", scenes_mp4], check=False)
-        if r.returncode != 0:
-            return (None, f"scene concat ffmpeg failed (exit {r.returncode})")
-        # Stage C: outro cut from the Short itself (the vertical final).
-        outro_start = short_duration - outro_seconds
-        if outro_start < 0:
-            return (None, f"outro start would be {outro_start:.2f}s (Short {short_duration:.2f}s, outro {outro_seconds:.2f}s)")
-        outro_mp4 = os.path.join(tmpdir, "outro.mp4")
-        r = run(["ffmpeg", "-v", "error", "-y",
-                 "-ss", f"{outro_start:.2f}", "-i", short_path,
-                 "-t", f"{outro_seconds:.2f}",
-                 "-c:v", "libx264", "-preset", "medium", "-crf", "20",
-                 "-color_range", "tv", "-colorspace", "bt709",
-                 "-color_primaries", "bt709", "-color_trc", "bt709",
-                 "-c:a", "aac", "-b:a", "160k", outro_mp4], check=False)
-        if r.returncode != 0:
-            return (None, f"outro cut ffmpeg failed (exit {r.returncode})")
-        # Stage D: concat scenes + outro (stream copy).
-        all_list = os.path.join(tmpdir, "concat-all.txt")
-        atomic_write(all_list, f"file '{scenes_mp4}'\nfile '{outro_mp4}'\n")
-        base_mp4 = os.path.join(tmpdir, "base.mp4")
-        r = run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0",
-                 "-i", all_list, "-c", "copy", base_mp4], check=False)
-        if r.returncode != 0:
-            return (None, f"scenes+outro concat ffmpeg failed (exit {r.returncode})")
-        # Stages E/F: music bed under the scenes + ASS captions + final
-        # encode with loudness normalization to -14 LUFS.
-        scenes_dur = round(sum(comp_durations), 3)
-        ass_path = os.path.join(tmpdir, "captions.ass")
-        atomic_write(ass_path, build_short2_ass(narrations, comp_durations))
-        cmd = ["ffmpeg", "-v", "error", "-y", "-i", base_mp4]
-        if music_path and os.path.exists(music_path):
-            vol = music_volume if music_volume else 0.116
-            cmd += ["-i", music_path]
-            audio_filter = (
-                f"[1:a]atrim=0:{scenes_dur},volume={vol},"
-                f"afade=t=out:st={max(scenes_dur - 2, 0)}:d=2[bed];"
-                f"[0:a][bed]amix=inputs=2:duration=first:normalize=0[mixed];"
-                f"[mixed]loudnorm=I=-14:TP=-1.5:LRA=11:linear=true[aout]")
-            print(f"  second Short music bed: {music_path} at volume {vol} under the scenes ({scenes_dur:.2f}s, fading out in the last 2s)")
-        else:
-            audio_filter = "[0:a]loudnorm=I=-14:TP=-1.5:LRA=11:linear=true[aout]"
-            print("  second Short music bed: none (bed file missing — shipping narration only)")
-        cmd += ["-filter_complex", audio_filter,
-                "-map", "0:v", "-map", "[aout]",
-                "-vf", f"subtitles={ass_path}",
-                "-c:v", "libx264", "-preset", "medium", "-crf", "20",
-                "-color_range", "tv", "-colorspace", "bt709",
-                "-color_primaries", "bt709", "-color_trc", "bt709",
-                "-c:a", "aac", "-b:a", "128k", "-ar", "48000", short2_path]
-        r = run(cmd, check=False)
-        if r.returncode != 0:
-            if os.path.exists(short2_path):
-                os.remove(short2_path)
-            return (None, f"final encode ffmpeg failed (exit {r.returncode})")
-        probe = run(["ffprobe", "-v", "error", "-show_entries",
-                     "format=duration", "-of", "csv=p=0", short2_path],
-                    check=False)
-        try:
-            cut_dur = float(probe.stdout.strip()) if probe.returncode == 0 else None
-        except ValueError:
-            cut_dur = None
-        if cut_dur is None or not (SHORT2_MIN_SECONDS <= cut_dur <= 60.5):
-            if os.path.exists(short2_path):
-                os.remove(short2_path)
-            return (None, f"assembled cut probed at {cut_dur}s (outside {SHORT2_MIN_SECONDS}..60.5s)")
-        return (cut_dur, None)
+        r = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-vf",
+                            "scale=8:8,format=gray", "-f", "rawvideo", "-"],
+                           capture_output=True, timeout=30)
+    except Exception:
+        return None
+    if r.returncode != 0 or len(r.stdout) < 64:
+        return None
+    return _ahash_bits(list(r.stdout[:64]))
+
+
+# Face-visibility check (Kylie 2026-12-02): the start-frame aHash only
+# proves frame 0 IS the star art — the vertical center-crop can still
+# cut the face off at an edge (the Kylie Short's frame 0 is the real
+# Kylie+Kendall photo, but the face is off-frame right, so the Short
+# opens on a faceless crop). The FINAL vertical frame 0 must therefore
+# also show a detectable face FULLY inside the frame.
+#
+# Detector: OpenCV Haar cascades (opencv-python-headless, pip — free),
+# frontal + profile, both directions. A face counts as visible only
+# when its bounding box stays FACE_EDGE_MARGIN inside every edge.
+#
+# LIMITS (documented, by design): Haar cascades miss some faces —
+# extreme profiles, heavy shadow, very dark skin against a dark
+# background, illustrations, tiny faces. The check FAILS CLOSED on
+# that: a star photo whose face the detector cannot see is rejected,
+# and the operator swaps in a clear frontal star photo. That is the
+# intended behaviour (a cover the detector cannot find a face in is
+# not a safe cover), but it means the check can false-negative on a
+# genuinely good frame — if that ever happens, the fix is a better
+# detector (e.g. a DNN face model), not loosening the margin. The
+# Durable OpenCV (2026-12-02): a system pip install of
+# opencv-python-headless gets WIPED on service/VM restarts (wiped twice
+# on Dec 2), which broke this check until someone reinstalled it. The
+# durable copy lives in a persistent venv under ~/workspace, which
+# survives restarts: ~/workspace/venvs/quality
+# (opencv-python-headless 4.9.0.80, numpy pinned to 1.26.4 — the 4.9.0
+# wheel is built against NumPy 1.x and will not import under NumPy 2).
+# The fallback is in-code, not a shebang change, because
+# finish-chunks.py is invoked three ways — direct exec (driver.sh,
+# laptop-render.sh — shebang), `python3 production/finish-chunks.py`
+# (short-first.sh), and as an imported module (test_finish_chunks.py)
+# — and only the in-code fallback covers all three.
+QUALITY_VENV = os.path.expanduser("~/workspace/venvs/quality")
+
+
+def _quality_venv_sitepackages():
+    """site-packages dirs of the durable quality venv (globbed, so the
+    Python minor version is not hard-coded)."""
+    import glob
+    return glob.glob(os.path.join(QUALITY_VENV, "lib", "python*", "site-packages"))
+
+
+def _import_cv2():
+    """Import cv2, falling back to the durable venv's site-packages when
+    the running interpreter has no opencv. Raises ImportError when
+    neither location has it (the caller fails closed)."""
+    try:
+        import cv2
+        return cv2
+    except ImportError:
+        pass
+    for site in _quality_venv_sitepackages():
+        if os.path.isdir(site) and site not in sys.path:
+            sys.path.insert(0, site)
+    import cv2  # raises ImportError if the venv has no opencv either
+    return cv2
+
+
+FACE_EDGE_MARGIN = 0.05
+
+
+def check_frame0_face(frame_path, job_id=None):
+    """Is a face present AND fully visible in this frame?
+    Returns (ok, detail). Pure except for the cv2 import and the file
+    read — the cascades ship with opencv-python-headless.
+    Fail-closed: a missing frame, a missing cv2, an unloaded cascade,
+    or no fully-visible face all return ok=False (the finish must not
+    ship a Short whose cover face it cannot verify). The detail carries
+    no job ident — the caller (check_short_start_frame) prefixes the
+    job; the failure-logging rule is satisfied by that enclosing line."""
+    if not os.path.exists(frame_path):
+        return False, f"face check: frame missing ({frame_path})"
+    try:
+        cv2 = _import_cv2()
+    except ImportError:
+        return False, ("face check: opencv (cv2) is not installed — neither the "
+                       "running interpreter nor the durable venv "
+                       f"({QUALITY_VENV}) has opencv-python-headless; "
+                       "reinstall it into the venv and re-run; the check FAILS "
+                       "closed rather than passing a frame it cannot verify")
+    try:
+        base = cv2.data.haarcascades
+        front = cv2.CascadeClassifier(os.path.join(base, "haarcascade_frontalface_default.xml"))
+        prof = cv2.CascadeClassifier(os.path.join(base, "haarcascade_profileface.xml"))
+        if front.empty() or prof.empty():
+            return False, f"face check: Haar cascade failed to load from {base}"
+        img = cv2.imread(frame_path)
+        if img is None:
+            return False, f"face check: could not read frame ({frame_path})"
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        h_px, w_px = gray.shape
+        faces = []
+        faces += list(front.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30)))
+        faces += list(prof.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30)))
+        flipped = cv2.flip(gray, 1)
+        for (x, y, w, h) in prof.detectMultiScale(flipped, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30)):
+            faces.append((w_px - x - w, y, w, h))
     except Exception as ex:
-        if os.path.exists(short2_path):
-            try:
-                os.remove(short2_path)
-            except OSError:
-                pass
-        return (None, f"assembly raised {type(ex).__name__}: {ex}")
+        return False, f"face check: detector error ({type(ex).__name__}: {ex})"
+    visible = []
+    cut_off = []
+    for (x, y, w, h) in faces:
+        box = (int(x), int(y), int(w), int(h))
+        if (x >= FACE_EDGE_MARGIN * w_px and y >= FACE_EDGE_MARGIN * h_px
+                and x + w <= (1 - FACE_EDGE_MARGIN) * w_px
+                and y + h <= (1 - FACE_EDGE_MARGIN) * h_px):
+            visible.append(box)
+        else:
+            cut_off.append(box)
+    if visible:
+        return True, (f"face check: {len(visible)} fully-visible face(s) "
+                      f"({'; '.join(f'{x},{y} {w}x{h}' for x, y, w, h in visible)})")
+    if cut_off:
+        return False, (f"face check: {len(cut_off)} face(s) detected but ALL cut off at an edge "
+                       f"({'; '.join(f'{x},{y} {w}x{h}' for x, y, w, h in cut_off)}) — "
+                       "the star's face must be fully inside the frame")
+    return False, "face check: no face detected in frame 0 — the Short must open on a clear, fully-visible star face"
+
+
+# Named-person art-source gate (Kylie 2026-12-02): several Kylie scenes
+# show the WRONG people — FLUX illustrations of generic people and
+# Pexels stock photos of random strangers — for scenes whose narration
+# names a specific star (Kylie, Timothee Chalamet, Kendall). Nothing
+# checked that: the art pool records where each scene's art came from
+# (scene.ArtSource) but no gate ever compared it to who the scene is
+# about. The gate: for every scene whose narration names a specific
+# person, the ArtSource must be a VERIFIED photo of that person — the
+# Wikimedia Commons leg (real, freely-licensed photo) or "manual" (a
+# human placed and verified it). Anything else (FLUX / illustration,
+# Pexels stock, OVH filler, unknown, missing) is an ERROR. Fail-closed:
+# an unknown or missing ArtSource on a named-person scene errors, it
+# never passes silently.
+#
+# Which scenes "name a person": the narration is matched against
+# (a) title persons — 2-word Tags whose normalised form appears in the
+# normalised Title (full / first / last name), and (b) the ranked
+# stars from StarRanking.cs (full / first / alias match — NO last-name
+# matching, so "Brown" or "Swift" never false-positive on a common
+# word). "remotion-visual" scenes (charts/tables) are exempt — they
+# depict no person.
+#
+# KNOWN LIMITS: a scene that names only an unranked, non-title person
+# (e.g. Kylie's scene 1 names "Pauline", Timothee's sister, by first
+# name only; scene 9 names "Michael Rubin", who is neither ranked nor
+# a title person) is NOT caught, and neither is a scene that refers to a
+# person by pronoun only ("He said..."). The gate is a floor, not a
+# proof of identity — a Commons photo of the WRONG star would still
+# need the human eye (the Commons leg's subject check). The C# mirror
+# (QualityGate.CheckImagesBatch step 6) enforces the same rule at
+# prep time; this Python copy is the finish-time backstop for jobs
+# prepped before the C# gate existed.
+VERIFIED_PHOTO_ART_SOURCES = frozenset({"wikimedia-commons", "manual"})
+
+# Surnames that are also ordinary English words ("a swift response",
+# "a brown coat"). A title person's LAST name is only matched when it
+# is NOT in this set — otherwise a Taylor Swift video would flag
+# every scene that says "swift". Full name and first name still match.
+COMMON_WORD_SURNAMES = frozenset({
+    "swift", "brown", "white", "black", "green", "king", "stone",
+    "long", "young", "ford", "cook", "reed", "fox", "wolf", "hart",
+    "cross", "day", "march", "may", "june", "april", "winter",
+    "summer", "snow", "rain", "rose", "gray", "grey", "hope", "grace",
+    "faith", "joy", "love", "light", "star", "moon", "sun", "sky",
+    "storm", "hall", "hill", "wood", "moore", "mills", "brooks",
+    "watts", "lane", "shaw", "wells", "ward", "vale", "wren", "york",
+    "steel", "sharp", "strong", "wise", "noble", "frank", "grant",
+    "ball", "bell", "carr", "cox", "gill", "holt", "jay", "lowe",
+    "mann", "nash", "neal", "owen", "pace", "rhodes", "rowe", "ryder",
+    "shore", "spencer", "starr", "thorne", "vaughn", "walsh",
+    "wilder", "zane", "banks", "woods", "fields", "frost", "chase",
+    "hunt", "west", "north", "south", "east", "cole", "reid", "dean",
+    "wade", "kane", "page", "rice",
+})
+
+
+def _normalise_name_text(text):
+    """Lowercase, strip diacritics, punctuation -> space, collapse
+    whitespace. So "Timothée Chalamet" matches "timothee chalamet"
+    and "Kylie Jenner" matches "kylie jenner"."""
+    if not text:
+        return ""
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = text.lower()
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _default_star_ranking_path():
+    """StarRanking.cs, resolved from this file's location (repo root
+    is the parent of production/). Single source of truth for the
+    ranked-star list — the same list the C# gate reads at runtime."""
+    return os.path.normpath(os.path.join(
+        HERE, "..", "BroadcastContentAutomation", "VideoGen", "StarRanking.cs"))
+
+
+_RANKED_STARS_CACHE = {}
+
+
+def _load_ranked_star_names(star_ranking_path=None):
+    """Parse StarRanking.cs into [(full, first, [aliases])] normalised
+    name tuples. Cached per path. Returns [] when the file cannot be
+    read (the gate then still judges title persons)."""
+    path = os.path.normpath(star_ranking_path or _default_star_ranking_path())
+    if path in _RANKED_STARS_CACHE:
+        return _RANKED_STARS_CACHE[path]
+    stars = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            src = f.read()
+    except Exception:
+        _RANKED_STARS_CACHE[path] = stars
+        return stars
+    for m in re.finditer(
+            r'new\s*\(\s*"([^"]+)"\s*,\s*[\d.]+\s*,\s*"[^"]*"\s*(?:,\s*\[([^\]]*)\]\s*)?\)', src):
+        full = _normalise_name_text(m.group(1))
+        if not full:
+            continue
+        aliases = [_normalise_name_text(a)
+                   for a in re.findall(r'"([^"]+)"', m.group(2) or "")
+                   if a.strip()]
+        first = full.split(" ")[0]
+        stars.append((full, first, aliases))
+    _RANKED_STARS_CACHE[path] = stars
+    return stars
+
+
+def _title_persons(script):
+    """2-word Tags whose normalised form appears in the normalised
+    Title. Returns [(full, first, last)] normalised tuples."""
+    title = _normalise_name_text(script.get("Title") or "")
+    persons = []
+    for tag in script.get("Tags") or []:
+        norm = _normalise_name_text(tag)
+        parts = norm.split(" ")
+        if len(parts) != 2 or not norm:
+            continue
+        if norm in title:
+            persons.append((norm, parts[0], parts[1]))
+    return persons
+
+
+def _persons_named_in(narration, title_persons, ranked_stars):
+    """Which persons does this narration name? Returns a list of the
+    normalised full names, in match order (title persons first, then
+    ranked stars). Matching is on word boundaries in the normalised
+    text: full name, first name, and (title persons only, and only
+    when the surname is not a common word) last name; ranked stars
+    also match on any listed alias. No last-name matching for ranked
+    stars — "Brown"/"Swift" must never false-positive."""
+    text = _normalise_name_text(narration or "")
+    if not text:
+        return []
+    padded = f" {text} "
+    named = []
+    for (full, first, last) in title_persons:
+        if (f" {full} " in padded or f" {first} " in padded
+                or (last not in COMMON_WORD_SURNAMES and f" {last} " in padded)):
+            named.append(full)
+    for (full, first, aliases) in ranked_stars:
+        if f" {full} " in padded or f" {first} " in padded:
+            named.append(full)
+            continue
+        for alias in aliases:
+            if alias and f" {alias} " in padded:
+                named.append(full)
+                break
+    return named
+
+
+def check_named_person_art(script, job_id=None, star_ranking_path=None):
+    """Named-person art-source gate. For each scene whose narration
+    names a specific person, the ArtSource must be a verified photo of
+    that person ("wikimedia-commons" or "manual"). Returns a list of
+    finding dicts {"scene", "person", "art_source", "message"} — one
+    per violating scene, in scene order. Empty list = gate passes.
+    "remotion-visual" scenes (SceneKind "visual") are exempt — they
+    depict no person. Pure: reads only the script dict (and
+    StarRanking.cs for the ranked-star list)."""
+    ident = f"job {job_id}: " if job_id else ""
+    title_persons = _title_persons(script)
+    ranked_stars = _load_ranked_star_names(star_ranking_path)
+    findings = []
+    for i, scene in enumerate(script.get("Scenes") or []):
+        if (scene.get("SceneKind") or "") == "visual":
+            continue
+        named = _persons_named_in(scene.get("Narration") or "",
+                                  title_persons, ranked_stars)
+        if not named:
+            continue
+        source = scene.get("ArtSource") or ""
+        if source in VERIFIED_PHOTO_ART_SOURCES:
+            continue
+        person = named[0]
+        if source:
+            why = (f"art came from {source}, not a verified photo of {person}")
+        else:
+            why = (f"art source is missing/unknown — cannot verify it is a photo of {person}")
+        findings.append({
+            "scene": i,
+            "person": person,
+            "art_source": source,
+            "message": (f"{ident}scene {i} names {person} but {why}; "
+                        f"replace with a verified photo of {person} "
+                        "(Wikimedia Commons / manual) before rendering"),
+        })
+    return findings
+
+
+def check_named_person_art_file(job_dir, job_id=None):
+    """Load <job_dir>/script.json and run the named-person art-source
+    gate. Returns (ok, findings). When script.json is missing or
+    unparseable the gate is SKIPPED with a warning (ok=True) — the
+    gate needs the script, and a missing script is caught by main()'s
+    load, not here; the finish must not fail twice for the same
+    missing file."""
+    script_path = os.path.join(job_dir, "script.json")
+    if not os.path.exists(script_path):
+        print(f"  warn: named-person art gate skipped — no script.json at {script_path}")
+        return True, []
+    try:
+        with open(script_path, encoding="utf-8") as f:
+            script = json.load(f)
+    except Exception as ex:
+        print(f"  warn: named-person art gate skipped — script.json unparseable: {ex}")
+        return True, []
+    findings = check_named_person_art(script, job_id=job_id or job_dir)
+    return (not findings), findings
+
+
+# ---------------------------------------------------------------------------
+# Image-relevance gate (Rishi 2026-12-02)
+# ---------------------------------------------------------------------------
+# Every scene's image must be relevant to its narration and at least
+# meet the video's storyline. The only relevance check before this was
+# stock-subject-mismatch (QualityGate.cs step 5): a fixed list of ~20
+# sports, Pexels context scenes only, Warning only, and it never looked
+# at the image itself. It could not catch the Kylie defects — a FLUX
+# illustration of a generic couple, a stock photo of random strangers,
+# a phone close-up for a scene about sitting in traffic.
+#
+# Approach (evaluated 2026-12-02):
+# - Local CLIP (ONNX, ViT-B/32 quantized) was SPIKED and REJECTED: on
+#   the Kylie frames the irrelevant images scored HIGHER than the good
+#   ones (similarity 0.226-0.258 for the bad frames vs 0.199-0.231 for
+#   the good ones). CLIP measures generic concept overlap ("a couple",
+#   "dinner"), not whether the image shows the specific people or
+#   situation — and it does not know who Kylie Jenner is. No threshold
+#   separates them. (Spike: ~/workspace/tmp/clip-spike/clip_spike.py.)
+# - Cloudflare Workers AI vision was REJECTED: LLaVA-1.5-7B was
+#   deprecated 2026-11-20 (HTTP 410 after that date); the replacement
+#   (Moondream) is token-priced, and the 10,000-neuron/day budget is
+#   already oversubscribed by FLUX.
+# - Gemini vision (gemini-3.1-flash-lite) was CHOSEN: a VLM judge that
+#   reasons about the specific content ("this shows an older couple,
+#   not Timothee driving to Santa Barbara"). gemini-3.6-flash was
+#   REJECTED: 20 requests/day free quota + frequent 503 overload.
+#   The judge retries transient 429/503 with backoff inside
+#   gemini_image.py, and the caller paces calls 6s apart.
+#
+# Calibration (live Gemini calls, 2026-12-02, frames in
+# ~/workspace/tmp/kylie-review-frames/, narrations from
+# job-20261202-001629/script.json). PASS = relevant, FLAG = irrelevant:
+#   short-t0.jpg  (scene 0, Kylie+Kendall photo)      PASS score 75
+#   short-t5.jpg  (scene 0, same photo, vertical)     PASS score 75
+#   long-t0.jpg   (scene 0, Kylie+Kendall, 16:9)      PASS score 65
+#   short-t15.jpg (scene 1, generic-couple illustr.)  FLAG score 10
+#   short-t30.jpg (scene 2, random strangers)         FLAG score 10
+#   short-t45.jpg (scene 4, phone close-up)           FLAG score 10
+#   short-t60.jpg (scene 5, woman who is NOT Kylie)   FLAG score 10
+#   long-t15.jpg  (scene 1, same illustration)        FLAG score 10
+#   long-t30.jpg  (scene 2, same strangers)           FLAG score 10
+#   long-t60.jpg  (scene 5, same illustration)        FLAG score 10
+# 10/10 correct. Good images score 65-75, bad ones all score 10, so
+# the thresholds sit in a wide empty band:
+#   score < 40        -> Error   (clear mismatch; blocks the finish)
+#   40 <= score < 60  -> Warning (borderline; logged, does not block)
+#   score >= 60       -> pass
+#
+# Cost: ~3-5s per judge call + 6s pacing, ~9-11s per uncached scene,
+# ~9 min for a fresh 57-scene video (one-time). Verdicts are cached in
+# <jobDir>/relevance-cache.json keyed by image + narration + story
+# hashes, so the finish backstop and re-runs only re-judge changed
+# scenes. ~57 Gemini requests per video, ~11% of the 500/day free
+# tier (shared with the script leg's handful of calls). When the judge
+# API is unavailable after retries, the check WARNs (fail-open) and
+# continues — a video must not stall on an infrastructure failure;
+# the finding is logged so the operator knows relevance was not
+# verified for that scene.
+GEMINI_HELPER = "/home/hatch/workspace/custom-connectors/custom.gemini/bin/gemini_image.py"
+RELEVANCE_JUDGE_MODEL = "gemini-3.1-flash-lite"
+RELEVANCE_ERROR_BELOW = 40
+RELEVANCE_WARN_BELOW = 60
+RELEVANCE_JUDGE_PACE_SECONDS = 6
+RELEVANCE_CACHE_FILENAME = "relevance-cache.json"
+
+
+def _judge_image_relevance(image_path, narration, story, model=RELEVANCE_JUDGE_MODEL):
+    """Call the Gemini judge helper once. Returns the verdict dict
+    {"score", "relevant", "reason"} or None when the judge is
+    unavailable (non-zero exit, timeout, unparseable output). The
+    helper retries transient 429/503 internally with backoff."""
+    try:
+        r = subprocess.run(
+            ["python3", GEMINI_HELPER, "judge",
+             "--image", image_path, "--scene", narration, "--story", story,
+             "--model", model],
+            capture_output=True, text=True, timeout=300)
+    except Exception as ex:
+        print(f"  warn: relevance judge failed to run for {os.path.basename(image_path)}: {ex}")
+        return None
+    if r.returncode != 0:
+        print(f"  warn: relevance judge unavailable for {os.path.basename(image_path)} "
+              f"(exit {r.returncode}): {(r.stderr or '').strip()[:200]}")
+        return None
+    try:
+        verdict = json.loads(r.stdout)
+        score = int(verdict["score"])
+        return {"score": score, "relevant": bool(verdict["relevant"]),
+                "reason": str(verdict.get("reason", ""))[:200]}
+    except (ValueError, KeyError, TypeError):
+        print(f"  warn: relevance judge returned unparseable output for "
+              f"{os.path.basename(image_path)}: {r.stdout[:200]}")
+        return None
+
+
+def _relevance_cache_path(job_dir):
+    return os.path.join(job_dir, RELEVANCE_CACHE_FILENAME)
+
+
+def _load_relevance_cache(job_dir, cache_path=None):
+    """Load the relevance verdict cache. Returns {} when the file is
+    missing or corrupt — a corrupt cache is re-judged, never trusted."""
+    path = cache_path or _relevance_cache_path(job_dir)
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or data.get("version") != 1:
+            return {}
+        entries = data.get("entries")
+        return entries if isinstance(entries, dict) else {}
+    except Exception as ex:
+        print(f"  warn: relevance cache unreadable at {path} ({ex}) — re-judging all scenes")
+        return {}
+
+
+def _save_relevance_cache(job_dir, cache, cache_path=None, model=RELEVANCE_JUDGE_MODEL):
+    path = cache_path or _relevance_cache_path(job_dir)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "model": model, "entries": cache},
+                      f, indent=1, sort_keys=True)
+    except Exception as ex:
+        print(f"  warn: could not save relevance cache at {path}: {ex}")
+
+
+def _relevance_text_sha(narration, story):
+    """Hash of the judged text (narration + story title). The cache
+    entry is valid only when the image AND this text are unchanged.
+    Mirrors QualityGate.CheckImageRelevance (C#): the hash input is
+    narration + "\\n" + story, UTF-8, lowercase hex."""
+    import hashlib
+    return hashlib.sha256((narration + "\n" + story).encode("utf-8")).hexdigest()
+
+
+def _clip_midframe_py(clip_path):
+    """One still from the middle of a stock clip (ffmpeg). Returns
+    (temp_png_path, None) — the caller deletes the temp file — or
+    (None, reason). Mirrors QualityGate.ExtractClipMidFrame."""
+    try:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", clip_path],
+            capture_output=True, text=True, timeout=30)
+        duration = float(probe.stdout.strip())
+        if duration <= 0:
+            return None, "could not probe duration"
+    except Exception as ex:
+        return None, f"could not probe duration ({ex})"
+    tmp = tempfile.mktemp(prefix="rel-midframe-", suffix=".png")
+    r = subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-ss", str(duration / 2),
+         "-i", clip_path, "-frames:v", "1", tmp],
+        capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 or not os.path.exists(tmp):
+        return None, "ffmpeg could not extract a mid-frame"
+    return tmp, None
+
+
+def _resolve_scene_visual(scene, job_dir):
+    """Resolve the image file to judge for one scene. Returns
+    (path, temp_path_or_None, skip_reason_or_None). temp_path is a
+    mid-frame temp file the caller must delete; it is None for art
+    files. skip_reason is set when the scene has no image to judge
+    (visual scenes, missing art) — the caller skips it silently; the
+    image-exists check is the one that flags missing art."""
+    kind = scene.get("SceneKind") or ""
+    if kind == "visual":
+        return None, None, "visual"
+    if kind == "context":
+        clip = scene.get("ClipPath") or ""
+        if clip:
+            full = clip if os.path.isabs(clip) else os.path.join(job_dir, clip)
+            if not os.path.exists(full):
+                return None, None, "clip missing"
+            mid, why = _clip_midframe_py(full)
+            if mid:
+                return mid, mid, None
+            return None, None, f"clip mid-frame unavailable ({why})"
+        img = scene.get("ImagePath") or ""
+        if img:
+            full = img if os.path.isabs(img) else os.path.join(job_dir, img)
+            if os.path.exists(full):
+                return full, None, None
+            return None, None, "image missing"
+        return None, None, "no clip or image"
+    art = scene.get("LandscapeImagePath") or scene.get("ImagePath") or ""
+    if not art:
+        return None, None, "no art path"
+    full = art if os.path.isabs(art) else os.path.join(job_dir, art)
+    if not os.path.exists(full):
+        return None, None, "art missing"
+    return full, None, None
+
+
+def check_image_relevance(script, job_dir, job_id=None, judge=None, cache_path=None):
+    """Image-relevance gate. Judges every scene's image against its
+    narration + the video's storyline (title). Returns a list of
+    finding dicts {"scene", "score", "severity", "message"} — one per
+    scene that fails or warns, in scene order. Empty list = all pass.
+    score < 40 -> "error"; 40-59 -> "warning"; >= 60 -> pass.
+    `judge` is an injectable (image_path, narration, story) ->
+    verdict-dict-or-None, for tests; the default calls the Gemini
+    judge helper. Verdicts are cached (see the module note) so re-runs
+    only re-judge changed scenes. When the judge is unavailable for a
+    scene, the finding is a "warning" (fail-open) — the video must not
+    stall on an infrastructure failure. Pure except for the judge
+    subprocess calls and the cache file."""
+    ident = f"job {job_id}: " if job_id else ""
+    story = script.get("Title") or ""
+    cache = _load_relevance_cache(job_dir, cache_path)
+    dirty = False
+    findings = []
+    judged = 0
+    for i, scene in enumerate(script.get("Scenes") or []):
+        narration = scene.get("Narration") or ""
+        visual, temp_path, skip = _resolve_scene_visual(scene, job_dir)
+        try:
+            if skip:
+                continue
+            image_sha = sha256_file(visual)
+            text_sha = _relevance_text_sha(narration, story)
+            entry = cache.get(str(i))
+            verdict = None
+            if (isinstance(entry, dict)
+                    and entry.get("imageSha") == image_sha
+                    and entry.get("textSha") == text_sha
+                    and isinstance(entry.get("score"), int)):
+                verdict = {"score": entry["score"],
+                           "relevant": bool(entry.get("relevant")),
+                           "reason": str(entry.get("reason", ""))}
+            else:
+                # Pace live API calls only — an injected (fake) judge
+                # needs no pacing, and sleeping 6s per scene would stall
+                # a 57-scene batch by ~6 min per check_image_relevance call.
+                if judged and judge is None:
+                    time.sleep(RELEVANCE_JUDGE_PACE_SECONDS)
+                call = judge or _judge_image_relevance
+                verdict = call(visual, narration, story)
+                judged += 1
+                if verdict is not None:
+                    cache[str(i)] = {
+                        "imageSha": image_sha, "textSha": text_sha,
+                        "score": int(verdict["score"]),
+                        "relevant": bool(verdict["relevant"]),
+                        "reason": str(verdict.get("reason", ""))[:200],
+                        "model": RELEVANCE_JUDGE_MODEL,
+                    }
+                    dirty = True
+            if verdict is None:
+                findings.append({
+                    "scene": i, "score": None, "severity": "warning",
+                    "message": (f"{ident}scene {i} relevance could not be judged "
+                                f"(judge unavailable) — the image was not verified "
+                                f"against the scene; check it by eye before upload"),
+                })
+                continue
+            score = int(verdict["score"])
+            if score >= RELEVANCE_WARN_BELOW:
+                continue
+            severity = "error" if score < RELEVANCE_ERROR_BELOW else "warning"
+            verb = "does not illustrate" if severity == "error" else "only loosely matches"
+            findings.append({
+                "scene": i, "score": score, "severity": severity,
+                "message": (f"{ident}scene {i} image {verb} the scene "
+                            f"(relevance score {score}/100): "
+                            f"{verdict.get('reason', '')} — replace it with an image "
+                            f"that shows what the narration describes, or that at "
+                            f"least meets the storyline"),
+            })
+        finally:
+            if temp_path:
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+    if dirty:
+        _save_relevance_cache(job_dir, cache, cache_path)
+    return findings
+
+
+def check_image_relevance_file(job_dir, job_id=None, judge=None, cache_path=None):
+    """Load <job_dir>/script.json and run the image-relevance gate.
+    Returns (ok, findings): ok is False only when an ERROR-severity
+    finding exists (a clear mismatch); warnings (borderline, or judge
+    unavailable) do not fail the finish. When script.json is missing
+    or unparseable the gate is SKIPPED with a warning (ok=True) — the
+    gate needs the script, and a missing script is caught by main()'s
+    load, not here."""
+    script_path = os.path.join(job_dir, "script.json")
+    if not os.path.exists(script_path):
+        print(f"  warn: image-relevance gate skipped — no script.json at {script_path}")
+        return True, []
+    try:
+        with open(script_path, encoding="utf-8") as f:
+            script = json.load(f)
+    except Exception as ex:
+        print(f"  warn: image-relevance gate skipped — script.json unparseable: {ex}")
+        return True, []
+    findings = check_image_relevance(script, job_dir, job_id=job_id or job_dir,
+                                     judge=judge, cache_path=cache_path)
+    ok = not any(f.get("severity") == "error" for f in findings)
+    return ok, findings
+
+
+def check_short_start_frame(video_path, star_art_path, job_id=None):
+    """Start-frame rule (Rishi 2026-11-28): a Short's frame 0 must be the
+    clean star photo (no overlay text, no badge, no pill) — every
+    platform's cover defaults to the video's first frame, so frame 0 IS
+    the cover everywhere. Extracts frame 0 and compares its 8x8 average
+    hash to the job's star art (scene00-art.png, the title-card photo).
+    Returns (ok, detail): ok is False when frame 0 is not the star art
+    (aHash distance > 12), or when either image cannot be read. The
+    detail line names the distance and the frame-0 JPEG size (a small
+    file is a softness hint — Ariana's soft frame 0 was 59 KB vs
+    Taylor's sharp 111 KB at the same 1080x1920). Pure: no files left
+    behind except the temp frame grab, which is removed."""
+    ident = f"[{job_id}] " if job_id else ""
+    if not os.path.exists(video_path):
+        return (False, f"{ident}start-frame check: video missing ({video_path})")
+    if not os.path.exists(star_art_path):
+        return (False, f"{ident}start-frame check: star art missing ({star_art_path})")
+    tmpdir = tempfile.mkdtemp(prefix="startframe-")
+    try:
+        frame0 = os.path.join(tmpdir, "frame0.jpg")
+        r = run(["ffmpeg", "-v", "error", "-y", "-i", video_path,
+                 "-frames:v", "1", frame0], check=False)
+        if r.returncode != 0 or not os.path.exists(frame0):
+            return (False, f"{ident}start-frame check: could not extract frame 0 from {os.path.basename(video_path)}")
+        h_frame = _ahash_8x8(frame0)
+        h_star = _ahash_8x8(star_art_path)
+        if h_frame is None or h_star is None:
+            return (False, f"{ident}start-frame check: could not hash frame 0 or the star art")
+        dist = bin(h_frame ^ h_star).count("1")
+        size = os.path.getsize(frame0)
+        detail = (f"{ident}start-frame check: {os.path.basename(video_path)} frame 0 vs star art "
+                  f"aHash distance {dist}/64 (threshold <= 12), frame-0 JPEG {size} bytes")
+        if dist > 12:
+            return (False, detail + " — frame 0 is NOT the star photo")
+        if size < 80_000:
+            detail += " — frame 0 is small for 1080x1920; check the star photo is sharp (a soft source upscales soft)"
+        # Face-visibility check (Kylie 2026-12-02): the aHash above only
+        # proves frame 0 IS the star art — the vertical center-crop can
+        # still cut the face off at an edge (Kylie's frame 0 passed the
+        # aHash and showed no face). The face must be present AND fully
+        # inside the frame; a cut-off or undetectable face FAILS the
+        # finish (the Short's cover is its first frame everywhere).
+        face_ok, face_detail = check_frame0_face(frame0, job_id=job_id)
+        detail += f"; {face_detail}"
+        if not face_ok:
+            return (False, detail + " — the star's face must be fully visible in the Short's frame 0")
+        return (True, detail)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def pick_short_title(script):
+    """The main Short's own title (fix #7, Rishi 2026-11-28): variant 2
+    (TitleVariants[1], already trimmed to <=60 by the pick rule) when
+    the prep applied the title pick (TitlePickApplied); otherwise the
+    plain script title (legacy behaviour — jobs prepped before the fix
+    keep the plain title, and the pick rule applies to new preps from
+    Taylor onward). Short-first (playbook #3): the Short IS the product,
+    so it takes the winner itself (TitleVariants[0] = script.Title),
+    trimmed to <=60. Mirrors VideoGen/Program.cs RunAssembleAsync, which
+    writes the same Short sidecar for local --assemble renders."""
+    variants = script.get("TitleVariants") or []
+    if script.get("ShortFirst"):
+        if script.get("TitlePickApplied") and variants and (variants[0] or "").strip():
+            return fit(variants[0], 60)
+        return fit(script["Title"], 60)
+    if script.get("TitlePickApplied") and len(variants) > 1 and (variants[1] or "").strip():
+        return fit(variants[1], 60)
+    return fit(script["Title"], 100)
 
 
-def make_short2_thumbnail(job_id, final, short2_path):
-    """Thumbnail still for the assembled cut: a frame from the cut at
-    ~1s. It must differ from the main Short's first frame — an identical
-    frame would repeat the duplicate-thumbnail defect. Retry at 3s when
-    identical. Bonus only: a missing thumb never fails the finish.
-    Returns the thumbnail path, or None."""
-    thumb_path = os.path.splitext(short2_path)[0] + ".thumb.jpg"
-    main_frame_tmp = os.path.join(
-        tempfile.gettempdir(),
-        f"{os.path.basename(short2_path)}.mainframe-{os.getpid()}.jpg")
-    try:
-        grab_main = run(["ffmpeg", "-y", "-ss", "1", "-i", final,
-                         "-frames:v", "1", "-q:v", "2", main_frame_tmp],
-                        check=False)
-        grab_cut = run(["ffmpeg", "-y", "-ss", "1", "-i", short2_path,
-                        "-frames:v", "1", "-q:v", "2", thumb_path],
-                       check=False)
-        if (grab_main.returncode != 0 or grab_cut.returncode != 0
-                or not os.path.exists(thumb_path)
-                or not os.path.exists(main_frame_tmp)):
-            print(f"  WARNING [{job_id}]: second Short thumbnail frame extraction failed — continuing without a thumbnail still.", file=sys.stderr)
-            if os.path.exists(thumb_path):
-                os.remove(thumb_path)
-            return None
-        if sha256_file(main_frame_tmp) == sha256_file(thumb_path):
-            print("  second Short thumbnail at 1s is identical to the main Short's first frame — retrying at 3s")
-            grab_retry = run(["ffmpeg", "-y", "-ss", "3", "-i", short2_path,
-                              "-frames:v", "1", "-q:v", "2", thumb_path],
-                             check=False)
-            if grab_retry.returncode != 0 or not os.path.exists(thumb_path):
-                print(f"  WARNING [{job_id}]: second Short thumbnail retry at 3s failed — continuing without a thumbnail still.", file=sys.stderr)
-                if os.path.exists(thumb_path):
-                    os.remove(thumb_path)
-                return None
-            print(f"  second Short thumbnail: {thumb_path} (frame at 3s)")
-        else:
-            print(f"  second Short thumbnail: {thumb_path} (frame at 1s, differs from main Short first frame)")
-        return thumb_path
-    except Exception as ex:
-        print(f"  WARNING [{job_id}]: second Short thumbnail failed ({type(ex).__name__}: {ex}) — continuing without a thumbnail still.", file=sys.stderr)
-        if os.path.exists(thumb_path):
-            try:
-                os.remove(thumb_path)
-            except OSError:
-                pass
+# Designed vertical thumbnail (Fix 6, Python side) — mirrors
+# VideoGen/ThumbnailBuilder.cs (fix #3, 1280x720 landscape variants),
+# adapted to the 1080x1920 vertical Short: the base is the job's star
+# art (scene00-art.png, the sharp source — never a video frame), the
+# overlay is 1-3 hook words from the title, and the mobile legibility
+# check is the same geometric check (cap height at 320px wide). The
+# C# builder's star-name exclusion needs StarRanking.TryMatchStar,
+# which has no Python equivalent in the finish path, so
+# derive_overlay_words takes an optional star_name (None here: the
+# finish passes none, and the v1 payoff words rarely contain it).
+THUMBNAIL_STOPWORDS = {
+    "A", "AN", "THE", "OF", "TO", "IN", "ON", "FOR", "AND", "OR",
+    "HIS", "HER", "ITS", "WITH", "AFTER", "BEFORE", "IS", "ARE",
+    "WAS", "WERE", "BE", "BY", "AT", "FROM", "AS", "IT", "S",
+    "THAT", "COULD", "WOULD", "WILL", "CAN", "HE", "SHE", "THEY",
+    "THIS", "WHAT", "WHY", "HOW", "WHEN", "UP", "DOWN", "OUT",
+    "OFF", "NEW", "HERE", "MEANS",
+}
+THUMBNAIL_FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+
+def _thumbnail_tokenize(text):
+    """Title tokens, uppercased: runs of letters/digits; single
+    letters are initials/possessive fragments and are dropped, digits
+    ("GTA 6") stay. Mirrors ThumbnailBuilder.Tokenize."""
+    tokens, buf = [], []
+    for ch in (text or ""):
+        if ch.isalnum():
+            buf.append(ch.upper())
+        elif buf:
+            tokens.append("".join(buf))
+            buf = []
+    if buf:
+        tokens.append("".join(buf))
+    return [t for t in tokens if len(t) > 1 or t[0].isdigit()]
+
+
+def derive_overlay_words(title, star_name=None):
+    """1-3 overlay words per variant, derived from the title with a
+    mechanical rule (no model call): significant words = title tokens
+    minus stopwords, minus the star's name, minus single letters.
+    v1 = last two (the payoff/stakes, usually after the dash),
+    v2 = first two (the topic), v3 = longest single word (ties: the
+    earliest). Mirrors ThumbnailBuilder.DeriveOverlayWords."""
+    star_tokens = set(_thumbnail_tokenize(star_name)) if star_name else set()
+    words = [t for t in _thumbnail_tokenize(title)
+             if t not in THUMBNAIL_STOPWORDS and t not in star_tokens]
+    if not words:
+        return ("SPOTLIGHT", "SPOTLIGHT", "SPOTLIGHT")
+    if len(words) == 1:
+        return (words[0], words[0], words[0])
+    v1 = " ".join(words[-2:])
+    v2 = " ".join(words[:2])
+    v3 = max(words, key=len)
+    return (v1, v2, v3)
+
+
+def fit_thumbnail_font_size(words, max_width_px=900):
+    """Bold-cap font size that fits the words in a max_width_px band.
+    DejaVu Sans Bold caps average ~0.70em advance. Clamped to
+    [60, 100]. Mirrors ThumbnailBuilder.FitFontSize."""
+    if not (words or "").strip():
+        return 100
+    fitted = int(max_width_px / (0.70 * len(words)))
+    return max(60, min(100, fitted))
+
+
+def check_mobile_legibility(font_size_px, canvas_width_px=1080):
+    """320px mobile legibility check (a geometric check, not OCR).
+    The overlay is drawn at canvas_width_px wide and the phone renders
+    it at 320px, so the cap height shrinks by 320/canvas_width_px;
+    DejaVu caps are ~0.73em. PASS needs >= 9px cap height at 320px
+    wide and a font size >= 60. Mirrors
+    ThumbnailBuilder.CheckMobileLegibility (whose canvas is 1280px
+    wide for landscape; the vertical canvas is 1080px). Returns
+    (text_height_at_320px, pass)."""
+    height = font_size_px * 0.73 * 320.0 / canvas_width_px
+    return (height, height >= 9.0 and font_size_px >= 60)
+
+
+def build_vertical_thumbnail(job_dir, title, final_path, star_name=None):
+    """Build the designed 1080x1920 thumbnail for a vertical final:
+    the job's star art (scene00-art.png) cover-cropped to 1080x1920
+    (top-biased, where the face is) with the v1 payoff words burned
+    in as a white bold overlay on a dark band in the lower third.
+    Writes "<slug>-en-short.thumb.jpg" next to the Short mp4 (same
+    stem as the Short file) and returns its path, or None when it
+    cannot be built. A missing thumbnail must never block a video:
+    missing star art, a missing PIL/font, or any build error logs a
+    loud warning and returns None. PIL is imported lazily so the
+    finish still runs where PIL is not installed."""
+    star_art = os.path.join(job_dir, "scene00-art.png")
+    out_path = os.path.splitext(final_path)[0] + ".thumb.jpg"
+    if not os.path.exists(star_art):
+        print(f"  WARNING: designed vertical thumbnail skipped — no star art at {star_art}",
+              file=sys.stderr)
         return None
-    finally:
-        if os.path.exists(main_frame_tmp):
-            try:
-                os.remove(main_frame_tmp)
-            except OSError:
-                pass
+    try:
+        from PIL import Image, ImageDraw, ImageFont, ImageOps
+    except ImportError:
+        print("  WARNING: designed vertical thumbnail skipped — PIL is not installed",
+              file=sys.stderr)
+        return None
+    if not os.path.exists(THUMBNAIL_FONT_PATH):
+        print(f"  WARNING: designed vertical thumbnail skipped — no bold font at {THUMBNAIL_FONT_PATH}",
+              file=sys.stderr)
+        return None
+    try:
+        words, _, _ = derive_overlay_words(title, star_name)
+        font_size = fit_thumbnail_font_size(words)
+        # Measure-and-shrink safety net (never below 48px) so the words
+        # never overflow the frame, whatever the 0.70em estimate says.
+        font = ImageFont.truetype(THUMBNAIL_FONT_PATH, font_size)
+        while font_size > 48 and font.getlength(words) > 980:
+            font_size -= 4
+            font = ImageFont.truetype(THUMBNAIL_FONT_PATH, font_size)
+        # Wrap to lines only if the words still do not fit on one line.
+        lines = [words]
+        if font.getlength(words) > 980:
+            lines, line = [], ""
+            for word in words.split(" "):
+                trial = f"{line} {word}".strip()
+                if line and font.getlength(trial) > 980:
+                    lines.append(line)
+                    line = word
+                else:
+                    line = trial
+            if line:
+                lines.append(line)
+        img = Image.open(star_art).convert("RGB")
+        img = ImageOps.fit(img, (1080, 1920), method=Image.LANCZOS,
+                           centering=(0.5, 0.25))
+        overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        line_height = int(font_size * 1.25)
+        block_h = line_height * len(lines)
+        # Lower third: the block's bottom edge sits at y=1700, clear of
+        # the bottom UI strip on Shorts/Reels.
+        block_top = 1700 - block_h
+        draw.rectangle([0, block_top - 24, 1080, 1700 + 24], fill=(0, 0, 0, 150))
+        img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+        draw = ImageDraw.Draw(img)
+        stroke = max(2, font_size // 15)
+        for i, line in enumerate(lines):
+            line_w = font.getlength(line)
+            draw.text(((1080 - line_w) / 2, block_top + i * line_height),
+                      line, font=font, fill=(255, 255, 255),
+                      stroke_width=stroke, stroke_fill=(0, 0, 0))
+        img.save(out_path, "JPEG", quality=90)
+        text_height, mobile_pass = check_mobile_legibility(font_size)
+        print(f"  Thumbnail: {os.path.basename(out_path)} words='{words}' "
+              f"font={font_size} 320px text height={text_height:.1f}px "
+              f"mobile-check={'PASS' if mobile_pass else 'WARN'}.")
+        if not mobile_pass:
+            print(f"  WARNING: vertical thumbnail mobile legibility check failed "
+                  f"(text height {text_height:.1f}px at 320px wide) — thumbnail still written",
+                  file=sys.stderr)
+        return out_path
+    except Exception as ex:
+        print(f"  WARNING: designed vertical thumbnail failed ({ex}) — continuing without one",
+              file=sys.stderr)
+        return None
 
-
-def first_sentence_title(narration):
-    """The first sentence of a narration, as a title: the text up to and
-    including the first ". " / "? " / "! " boundary, or the whole text
-    when it is a single sentence. A trailing "." is dropped (a title is
-    not a sentence); a trailing "?" / "!" is kept. Truncated to 100
-    chars (the YouTube title limit). Empty when the narration is null,
-    blank, or yields no words. Mirrors VideoGen/ShortRules.cs
-    FirstSentence so both sides of the pipeline derive the same title."""
-    text = (narration or "").strip()
-    if not text:
-        return ""
-    idx = -1
-    for boundary in (". ", "? ", "! "):
-        found = text.find(boundary)
-        if found >= 0 and (idx < 0 or found < idx):
-            idx = found
-    sentence = text[:idx + 1].strip() if idx >= 0 else text
-    if sentence.endswith("."):
-        sentence = sentence[:-1].rstrip()
-    if len(sentence) > 100:
-        sentence = sentence[:100].rstrip()
-    return sentence
-
-
-def pick_second_short_title(main_title, variants, opening_narration):
-    """The 2nd Short's own title. Variant 3 = variants[2] when present,
-    non-empty, and different from the main title (case-insensitive,
-    trimmed) — used as-is, fallback False. Otherwise a title derived
-    from the opening narration's first sentence (first_sentence_title)
-    — fallback False. Only when there is no usable variant AND no
-    usable narration does it fall back to the main title, with
-    fallback True and a loud stderr warning: a 2nd Short wearing the
-    main Short's title is the defect this rule exists to prevent.
-    Mirrors VideoGen/ShortRules.cs PickSecondShortTitle.
-    Returns (title, used_fallback)."""
-    main = (main_title or "").strip()
-    variants = variants or []
-    if len(variants) > 2:
-        candidate = (variants[2] or "").strip()
-        if candidate and candidate.lower() != main.lower():
-            return (candidate, False)
-    derived = first_sentence_title(opening_narration)
-    if derived:
-        return (derived, False)
-    print(f"  WARNING: no usable title variant or opening narration for second Short — reusing main title {main_title!r} (Short2TitleFallback=true)", file=sys.stderr)
-    return (main_title, True)
 
 
 def atomic_write(path, text, encoding="utf-8"):
@@ -1016,7 +1563,7 @@ def main():
     # --check-final-only: is the orientation already finished by --assemble
     # (final + sidecar + SRT valid)? No chunks needed.
     if args.check_final_only:
-        return check_final(final, w, h, total_frames, fps)
+        return check_final(final, w, h, total_frames, fps, job=job)
     # --check-chunks-only: are all chunks present and valid (ready to finish)?
     if args.check_chunks_only:
         return check_chunks(chunks_dir, prefix, ranges, props_path, fps)
@@ -1031,7 +1578,7 @@ def main():
         if not os.path.exists(final):
             print(f"final file not present yet: {final}")
             return 1
-        return check_final(final, w, h, total_frames, fps)
+        return check_final(final, w, h, total_frames, fps, job=job)
     if args.dry_run:
         n_brief = len(props.get("briefScenes") or [])
         print("DRY RUN: would concatenate, loudnorm, write SRT/thumbnail/sidecar, verify.")
@@ -1040,8 +1587,6 @@ def main():
         if orientation == "landscape":
             print(f"  thumbnail: 1280x720 from first story scene (index>=1) landscape art")
         print(f"  sidecar: {os.path.splitext(final)[0] + '.json'} (Approved=false)")
-        if orientation == "vertical":
-            print("  second Short: payoff scenes assembled from job assets (-short2.mp4 + sidecar, own title + thumbnail, +12h publish hold as fallback) when the Short runs over 60s")
         return 0
 
     os.makedirs(out_dir, exist_ok=True)
@@ -1119,11 +1664,6 @@ def main():
     # is skipped as before. A stale cut from an earlier, longer finish
     # is removed when the Short now fits in 60s.
     _FINISH_CTX["step"] = "3b-story60"
-    short2_path = None
-    short2_duration = None
-    short2_title = None
-    short2_title_fallback = False
-    short2_publish_after = None
     story60 = os.path.splitext(final)[0] + "-story60.mp4"
     if orientation == "vertical":
         if total_frames / fps > 60:
@@ -1158,129 +1698,6 @@ def main():
             # would be stale — remove it so the Uploader never ships it.
             print(f"  removing stale story cut (Short now fits in 60s): {story60}")
             os.remove(story60)
-
-    # 3c. Second Short — payoff cut ASSEMBLED from the job's own assets
-    # (fix #5 rework, Rishi 2026-11-27: the old tail cut of the vertical
-    # master replayed the main Short's own scenes, and the landscape-cut
-    # rework was wrong too — there is NO full-length vertical master;
-    # the vertical render only ever covers the main Short itself).
-    # The cut is assembled from the payoff scenes' own portrait art +
-    # narration (zoompan segments), plus the outro/end card cut from
-    # the Short itself (the vertical final being finished here), with
-    # the music bed mixed under the scenes and ASS captions burned in
-    # — see assemble_second_short. No re-render, no new images, no new
-    # TTS, no landscape final needed: the vertical finish stands alone.
-    # The 2nd Short gets its own title (variant 3, else derived from
-    # the payoff's opening narration), its own thumbnail still, and a
-    # 12h publish hold as a FALLBACK (PublishAfterUtc = finish + 12h):
-    # the governing hold is measured from the main Short going live,
-    # and the uploader re-anchors it off the sibling main Short's
-    # YouTube publication time when that exists (cadence: uploads
-    # alternate every 12h, Rishi 2026-11-27 18:19 EST).
-    # Bonus only, like the story cut: every step here is check=False
-    # and a failed cut never fails the Short. No SRT is written for
-    # the cut: the burned-in captions are already in the picture.
-    _FINISH_CTX["step"] = "3c-short2"
-    if orientation == "vertical":
-        duration_s = total_frames / fps
-        if duration_s <= 60:
-            # The main Short already fits in 60s: a payoff cut would be a
-            # near-duplicate of it, not a second Short.
-            print("  no second Short: main Short already fits in 60s")
-        else:
-            landscape_props_path = os.path.join(job, "remotion-props-1920x1080.json")
-            if not os.path.exists(landscape_props_path):
-                print(f"  WARNING [{_FINISH_CTX['job']}]: no second Short cut — landscape props not found ({landscape_props_path}); the video ships with its main Short only.", file=sys.stderr)
-            else:
-                landscape_starts = None
-                try:
-                    with open(landscape_props_path) as f:
-                        landscape_props = json.load(f)
-                    _, landscape_starts, _, landscape_fps, _ = scene_starts(landscape_props)
-                    landscape_scenes = landscape_props.get("scenes") or []
-                except Exception as ex:
-                    print(f"  WARNING [{_FINISH_CTX['job']}]: no second Short cut — could not load landscape props ({landscape_props_path}): {type(ex).__name__}: {ex}; the video ships with its main Short only.", file=sys.stderr)
-                if landscape_starts is not None:
-                    outro_seconds = props.get("outroSeconds")
-                    if not outro_seconds or outro_seconds <= 0:
-                        print(f"  WARNING [{_FINISH_CTX['job']}]: no second Short cut — vertical props carry no outroSeconds (the Short's own outro closes the cut); the video ships with its main Short only.", file=sys.stderr)
-                    else:
-                        main_last_scene = len(prop_scenes) - 1
-                        try:
-                            scene_durations = [float(s["durationInSeconds"]) for s in landscape_scenes]
-                        except (KeyError, TypeError, ValueError) as ex:
-                            print(f"  WARNING [{_FINISH_CTX['job']}]: no second Short cut — landscape props carry an unusable scene duration ({type(ex).__name__}: {ex}); the video ships with its main Short only.", file=sys.stderr)
-                            scene_durations = None
-                        if scene_durations is not None:
-                            script_scenes = script.get("Scenes") or []
-                            narrations = ([s.get("Narration") for s in script_scenes]
-                                          if len(script_scenes) == len(scene_durations) else None)
-                            window, reason = select_payoff_scenes(
-                                scene_durations, outro_seconds, main_last_scene, narrations)
-                            if window is None:
-                                print(f"  WARNING [{_FINISH_CTX['job']}]: no second Short cut — {reason} (main Short covers scenes 0..{main_last_scene}); the video ships with its main Short only.", file=sys.stderr)
-                            else:
-                                missing = missing_short2_assets(job, window)
-                                if missing:
-                                    shown = ", ".join(missing[:3])
-                                    extra = f" (+{len(missing) - 3} more)" if len(missing) > 3 else ""
-                                    print(f"  WARNING [{_FINISH_CTX['job']}]: no second Short cut — payoff scene assets missing ({shown}{extra}); a cut is never shipped with a hole in it; the video ships with its main Short only.", file=sys.stderr)
-                                else:
-                                    comp_all = scene_composition_durations(
-                                        landscape_starts, landscape_fps,
-                                        landscape_props.get("outroSeconds", 0))
-                                    if len(comp_all) != len(scene_durations) or any(d is None or d <= 0 for d in comp_all):
-                                        print(f"  WARNING [{_FINISH_CTX['job']}]: no second Short cut — composition durations unusable ({comp_all}); the video ships with its main Short only.", file=sys.stderr)
-                                    else:
-                                        comp_window = [comp_all[i] for i in window]
-                                        payoff_narrations = [
-                                            script_scenes[i].get("Narration") if i < len(script_scenes) else None
-                                            for i in window]
-                                        main_title = fit(script["Title"], 100)
-                                        opening_narration = payoff_narrations[0] if payoff_narrations else None
-                                        variants = script.get("TitleVariants") or []
-                                        if (len(variants) > 2 and (variants[2] or "").strip()
-                                                and (variants[2] or "").strip().lower() != main_title.strip().lower()):
-                                            title_source = "title variant 3"
-                                        elif first_sentence_title(opening_narration):
-                                            title_source = "derived from payoff opening narration"
-                                        else:
-                                            title_source = "main title (fallback — no variant, no narration)"
-                                        short2_title, short2_title_fallback = pick_second_short_title(
-                                            main_title, variants, opening_narration)
-                                        short2_publish_after = (datetime.now(timezone.utc) + timedelta(hours=SHORT2_HOLD_HOURS)).isoformat()
-                                        short2_path = os.path.splitext(final)[0] + "2.mp4"
-                                        print(f"  second Short: assembling payoff scenes {window[0]}..{window[-1]} from job assets (no re-render)")
-                                        print(f"    scene composition durations (s): {', '.join(f'{i}:{d:.2f}' for i, d in zip(window, comp_window))}; outro {outro_seconds:.2f}s cut from the Short itself")
-                                        probe_short = run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                                           "-of", "csv=p=0", final], check=False)
-                                        try:
-                                            short_duration = float(probe_short.stdout.strip()) if probe_short.returncode == 0 else duration_s
-                                        except ValueError:
-                                            short_duration = duration_s
-                                        music_path = find_music_bed(
-                                            job, props.get("backgroundMusicPath"),
-                                            landscape_props.get("backgroundMusicPath"))
-                                        music_volume = (props.get("backgroundMusicVolume")
-                                                        or landscape_props.get("backgroundMusicVolume"))
-                                        cut_dur, asm_reason = assemble_second_short(
-                                            job, _FINISH_CTX["job"], window, comp_window,
-                                            payoff_narrations, outro_seconds, short_duration,
-                                            final, music_path, music_volume, landscape_fps,
-                                            short2_path)
-                                        if cut_dur is None:
-                                            # L81 pattern: stderr + job id + reason.
-                                            print(f"  WARNING [{_FINISH_CTX['job']}]: second Short assembly failed — {asm_reason}; the video ships with its main Short only.", file=sys.stderr)
-                                            if os.path.exists(short2_path):
-                                                os.remove(short2_path)
-                                            short2_path = None
-                                            short2_title = None
-                                            short2_publish_after = None
-                                        else:
-                                            short2_duration = cut_dur
-                                            print(f"  second Short: {short2_path} ({cut_dur:.2f}s, payoff scenes {window[0]}..{window[-1]} assembled from job assets, no re-render)")
-                                            print(f"    title: {short2_title!r} ({title_source}); PublishAfterUtc {short2_publish_after} (fallback hold, finish +{SHORT2_HOLD_HOURS}h — governing hold is sibling-anchored in the uploader)")
-                                            make_short2_thumbnail(_FINISH_CTX["job"], final, short2_path)
 
     # 4. SRT from the props scenes (the rendered scene list). Cue boundaries
     _FINISH_CTX["step"] = "4-srt"
@@ -1372,6 +1789,17 @@ def main():
                  "-frames:v", "1", "-q:v", "2", thumb])
         print(f"  {thumb}")
 
+    elif orientation == "vertical":
+        # Designed vertical thumbnail (Fix 6, Python side): star art +
+        # 1-3 hook words, 1080x1920, written next to the Short mp4 as
+        # "<slug>-en-short.thumb.jpg" and recorded in the sidecar's
+        # ThumbnailPath. A missing thumbnail never blocks the finish
+        # (build_vertical_thumbnail logs a loud warning and returns None).
+        print("Building designed vertical thumbnail...")
+        thumb = build_vertical_thumbnail(job, script["Title"], final)
+        if thumb:
+            print(f"  {thumb}")
+
     print("Writing sidecar...")
     # MusicTrack drives the uploader's CC BY credit (Program.cs:1650). The
     # --assemble path saves it into script.json, but the chunk path never
@@ -1396,14 +1824,26 @@ def main():
                                               max_hashtags=8, max_length=300)
         short_tiktok = with_canonical_hashtags(script["TikTokCaption"], canonical,
                                                max_hashtags=4, max_length=150)
+        # Threads caption override (Fix 3): Threads caps at 500 chars
+        # and takes up to 4 canonical tags. The TikTok caption is the
+        # base (same short-form voice); when it is missing, the Reels
+        # caption is used instead.
+        short_threads = with_canonical_hashtags(
+            script.get("TikTokCaption") or script.get("ReelsCaption"), canonical,
+            max_hashtags=4, max_length=500)
         # Quality gate: a CC BY bed must be credited in the shipped
         # description (the uploader appends the same line idempotently
         # at upload time; the sidecar carries it already). The vertical
         # Description keeps its #Shorts hashtag (the YouTube marker).
         sidecar = {
-            "Title": fit(script["Title"], 100),
+            # Fix #7 (Rishi 2026-11-28): the Short takes variant 2 when
+            # the prep applied the title pick; otherwise the plain title.
+            # Short-first (playbook #3): the Short IS the product — it takes
+            # the winner (variant 0), no long-form exists yet, and the
+            # sidecar records ShortFirst so the uploader/bridge know.
+            "Title": pick_short_title(script),
             "Description": ensure_ccby_credit(short_reels + "\n\n#Shorts", music_track)[0],
-            "Tags": trim_tags(list(script["Tags"][:12]) + ["shorts"]),
+            "Tags": trim_tags(apply_base_tags(list(script["Tags"][:12]) + ["shorts"])),
             "Approved": False,
             "Language": lang,
             "Aspect": "vertical",
@@ -1411,6 +1851,10 @@ def main():
             "Channel": profile_id,
             "Targets": prof["vertical_targets"],
             "TitleVariants": script.get("TitleVariants"),
+            "TitleFormulaType": script.get("TitleFormulaType") or None,
+            "LongFormTitleVariantIndex": None if script.get("ShortFirst") else (0 if script.get("TitlePickApplied") else None),
+            "ShortTitleVariantIndex": 0 if script.get("ShortFirst") and script.get("TitlePickApplied") else (1 if script.get("TitlePickApplied") and len(script.get("TitleVariants") or []) > 1 else None),
+            "ShortFirst": True if script.get("ShortFirst") else None,
             "HookText": scenes[0]["Narration"] if scenes else None,
             "CommentPrompt": script.get("CommentPrompt") or None,
             "HookScore": script.get("HookScore"),
@@ -1423,7 +1867,9 @@ def main():
                 "instagram": short_reels,
                 "facebook": short_reels,
                 "tiktok": short_tiktok,
+                "threads": short_threads,
             },
+            "ThumbnailPath": thumb,
         }
     else:
         description = script["Description"]
@@ -1437,7 +1883,7 @@ def main():
         sidecar = {
             "Title": script["Title"],
             "Description": description,
-            "Tags": trim_tags(script["Tags"]),
+            "Tags": trim_tags(apply_base_tags(script["Tags"])),
             "Approved": False,
             "Language": lang,
             "Aspect": "landscape",
@@ -1445,6 +1891,9 @@ def main():
             "Channel": profile_id,
             "Targets": prof["landscape_targets"],
             "TitleVariants": script.get("TitleVariants"),
+            "TitleFormulaType": script.get("TitleFormulaType") or None,
+            "LongFormTitleVariantIndex": 0 if script.get("TitlePickApplied") else None,
+            "ShortTitleVariantIndex": 1 if script.get("TitlePickApplied") and len(script.get("TitleVariants") or []) > 1 else None,
             "HookText": scenes[0]["Narration"] if scenes else None,
             "CommentPrompt": script.get("CommentPrompt") or None,
             "Chapters": chapters,
@@ -1460,32 +1909,6 @@ def main():
     sidecar_path = os.path.splitext(final)[0] + ".json"
     dump_sidecar(sidecar_path, sidecar)
     print(f"  {sidecar_path}")
-    if orientation == "vertical" and short2_path is not None and os.path.exists(short2_path):
-        # Fix #5 rework: the second Short is a distinct payoff moment,
-        # so it carries its OWN title (variant 3 or derived from the
-        # payoff's opening narration), a 12h publish hold as a FALLBACK
-        # (PublishAfterUtc = finish + 12h — the governing hold is
-        # measured from the main Short going live and the uploader
-        # re-anchors it off the sibling main Short's YouTube
-        # publication time when that exists), and Short2TitleFallback=true
-        # only when the title fell back to the main title.
-        # Description/tags/targets still reuse the main Short's packaging.
-        # Its own sidecar (Approved=false)
-        # makes it an independent video for the uploader, with its own
-        # Publications; the "-short2" filename is what the uploader keys
-        # the quota guard and the sibling lookup on.
-        short2_sidecar = dict(sidecar)
-        short2_sidecar["DurationSeconds"] = short2_duration
-        short2_sidecar["Publications"] = {}
-        if short2_title is not None:
-            short2_sidecar["Title"] = short2_title
-        if short2_publish_after is not None:
-            short2_sidecar["PublishAfterUtc"] = short2_publish_after
-        if short2_title_fallback:
-            short2_sidecar["Short2TitleFallback"] = True
-        short2_sidecar_path = os.path.splitext(short2_path)[0] + ".json"
-        dump_sidecar(short2_sidecar_path, short2_sidecar)
-        print(f"  {short2_sidecar_path}")
 
     # 6. Verify.
     _FINISH_CTX["step"] = "6-verify"
@@ -1597,12 +2020,17 @@ def gate_check(final, w, h, total_frames, fps=30):
     return ok
 
 
-def check_final(final, w, h, total_frames, fps=30):
+def check_final(final, w, h, total_frames, fps=30, job=None):
     """Is this orientation already finished (final + sidecar + SRT valid)?
     Used by the driver to decide whether --assemble already delivered it.
     The sidecar must parse as JSON and the SRT must parse (cue structure),
     not merely exist — a truncated write by a killed finish used to pass
-    the existence-only check."""
+    the existence-only check. For a vertical final the Short's frame 0
+    must also be the star art (the start-frame check): the job dir is
+    threaded through from main(), which is the only caller, and the star
+    art is <job>/scene00-art.png. A missing star art FAILS a vertical
+    final — it is never skipped, so a Short cannot pass as finished
+    with an unverified cover."""
     if not os.path.exists(final):
         print(f"final file not present: {final}")
         return 1
@@ -1632,6 +2060,47 @@ def check_final(final, w, h, total_frames, fps=30):
         print(f"  FAIL: SRT {srt_path} does not parse: {e}", file=sys.stderr)
         return 1
     print(f"  final + sidecar (valid JSON) + SRT ({len(cues)} cues) all present and valid")
+    if w == 1080 and h == 1920:
+        if not job:
+            print("  FAIL: start-frame check cannot run — no job dir given", file=sys.stderr)
+            return 1
+        star_art = os.path.join(job, "scene00-art.png")
+        if not os.path.exists(star_art):
+            print(f"  FAIL: start-frame check cannot run — no star art at {star_art}", file=sys.stderr)
+            return 1
+        ok0, detail0 = check_short_start_frame(final, star_art, job_id=job)
+        print(f"  {detail0}")
+        if not ok0:
+            print(f"  FAIL: main Short start-frame check failed — {detail0}", file=sys.stderr)
+            return 1
+    # Named-person art-source gate (Kylie 2026-12-02) — see verify_final
+    # for the full note. Runs for both orientations (the art is the same
+    # in both cuts); the C# prep gate is the early enforcement, this is
+    # the finish-time backstop for jobs prepped before it existed.
+    if job:
+        gate_ok, gate_findings = check_named_person_art_file(job, job_id=job)
+        for fnd in gate_findings:
+            print(f"  FAIL: named-person art: {fnd['message']}", file=sys.stderr)
+        if not gate_ok:
+            print(f"  FAIL: named-person art gate: {len(gate_findings)} scene(s) show unverified art for a named person — replace with a verified photo of that person (Wikimedia Commons / manual) and re-render (finish aborted).", file=sys.stderr)
+            return 1
+    # Image-relevance gate (Rishi 2026-12-02) — see verify_final for the
+    # full note. Runs for both orientations (the art is the same in both
+    # cuts); the C# prep gate is the early enforcement, this is the
+    # finish-time backstop for jobs prepped before it existed. Only an
+    # ERROR (score < 40, a clear mismatch) fails the finish; a WARNING
+    # (borderline 40-59, or judge unavailable) is logged and passes.
+    if job:
+        rel_ok, rel_findings = check_image_relevance_file(job, job_id=job)
+        for fnd in rel_findings:
+            if fnd.get("severity") == "error":
+                print(f"  FAIL: image relevance: {fnd['message']}", file=sys.stderr)
+            else:
+                print(f"  warning: image relevance: {fnd['message']}")
+        if not rel_ok:
+            n_err = sum(1 for f in rel_findings if f.get("severity") == "error")
+            print(f"  FAIL: image-relevance gate: {n_err} scene(s) show an image that does not illustrate the scene — replace the art and re-render (finish aborted).", file=sys.stderr)
+            return 1
     return 0
 
 
@@ -1746,6 +2215,64 @@ def verify_final(final, w, h, total_frames, fps=30, job=None, orientation=None):
     for start, dur in gaps:
         if dur >= 5 and not (start <= 0.1 and dur >= 2):
             print(f"  warning: {dur:.1f}s silent gap at {start:.1f}s — dead air mid-video")
+    # Start-frame rule (Rishi 2026-11-28): a Short's frame 0 must be the
+    # clean star photo — every platform's cover defaults to the video's
+    # first frame. The Remotion title-card animation already guarantees
+    # it (all overlays fade in from opacity 0 at frame 0, first word at
+    # frame 6) — verify it here, and FAIL the finish if it broke, so a
+    # Short never ships with the wrong cover. Vertical only; the
+    # landscape long-form's first frame is the hook, not a cover.
+    if orientation == "vertical" and job:
+        star_art = os.path.join(job, "scene00-art.png")
+        if os.path.exists(star_art):
+            ok0, detail0 = check_short_start_frame(final, star_art, job_id=job)
+            print(f"  {detail0}")
+            if not ok0:
+                print(f"  FAIL: main Short start-frame check failed — {detail0}", file=sys.stderr)
+                ok = False
+        else:
+            # A missing star art FAILS a vertical finish: the start
+            # frame is the Short's cover everywhere, and a finish that
+            # cannot verify it must not ship. (It used to warn and pass.)
+            print(f"  FAIL: start-frame check cannot run — no star art at {star_art}", file=sys.stderr)
+            ok = False
+    # Named-person art-source gate (Kylie 2026-12-02): a scene whose
+    # narration names a specific person must show a VERIFIED photo of
+    # that person (Wikimedia Commons or hand-placed manual art). FLUX /
+    # Pexels / OVH art for a named-person scene is wrong-person art and
+    # FAILS the finish — the Kylie cut shipped exactly that and passed
+    # every earlier gate. Runs for both orientations (the art is the
+    # same in both cuts). The C# prep gate (QualityGate.CheckImagesBatch
+    # step 6) is the early enforcement; this is the finish-time backstop
+    # for jobs prepped before it existed.
+    if job:
+        gate_ok, gate_findings = check_named_person_art_file(job, job_id=job)
+        for fnd in gate_findings:
+            print(f"  FAIL: named-person art: {fnd['message']}", file=sys.stderr)
+        if not gate_ok:
+            print(f"  FAIL: named-person art gate: {len(gate_findings)} scene(s) show unverified art for a named person — replace with a verified photo of that person (Wikimedia Commons / manual) and re-render (finish aborted).", file=sys.stderr)
+            ok = False
+    # Image-relevance gate (Rishi 2026-12-02): every scene's image must
+    # be relevant to its narration and at least meet the storyline.
+    # The judge is Gemini vision (see check_image_relevance for the
+    # approach, calibration, and thresholds). Runs for both orientations
+    # (the art is the same in both cuts). The C# prep gate
+    # (QualityGate.CheckImagesBatch step 7) is the early enforcement;
+    # this is the finish-time backstop for jobs prepped before it
+    # existed. Only an ERROR (score < 40, a clear mismatch) fails the
+    # finish; a WARNING (borderline 40-59, or judge unavailable) is
+    # logged and passes.
+    if job:
+        rel_ok, rel_findings = check_image_relevance_file(job, job_id=job)
+        for fnd in rel_findings:
+            if fnd.get("severity") == "error":
+                print(f"  FAIL: image relevance: {fnd['message']}", file=sys.stderr)
+            else:
+                print(f"  warning: image relevance: {fnd['message']}")
+        if not rel_ok:
+            n_err = sum(1 for f in rel_findings if f.get("severity") == "error")
+            print(f"  FAIL: image-relevance gate: {n_err} scene(s) show an image that does not illustrate the scene — replace the art and re-render (finish aborted).", file=sys.stderr)
+            ok = False
     if not ok:
         return 1
     print("DONE")

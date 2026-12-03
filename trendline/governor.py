@@ -13,9 +13,22 @@ budgets live in trendline/governor-config.json. Both default to the
 files next to this script; --config/--ledger override them (tests).
 
 Design notes:
-- Windows reset at midnight America/Toronto (daily), on the hour
-  (hourly), on the 1st (monthly). A minute bucket enforces per-minute
-  caps (Groq 8K TPM, OVHcloud images 2/min).
+- Daily windows run 19:00–19:00 America/Toronto, labelled by their
+  start date (the window starting 19:00 Nov 28 is "2026-11-28");
+  hourly windows reset on the hour, monthly on the 1st (Toronto
+  time). A minute bucket enforces per-minute caps (Groq 8K TPM,
+  OVHcloud images 2/min). 19:00 EST is 00:00 UTC, the Cloudflare
+  pool reset, so a 19:05 prep starts on a fresh pool (Rishi
+  2026-11-27: daily prep at 19:05, a day ahead of the next video).
+  In EDT the local 19:00 boundary is 23:00 UTC, one hour ahead of
+  Cloudflare's reset; the governor window is what gates the prep,
+  and a live 4006 remains the backstop.
+- A ledger written before this boundary carries no "day_boundary"
+  marker: its stored day labels are Toronto calendar dates, which
+  cannot be mapped onto 19:00-anchored windows, so the first command
+  after the change rolls the daily counters over once and stamps the
+  marker (see Ledger.__enter__). After that, plain label comparison
+  governs.
 - `check` is read-only (does the provider have room for this call?).
   `acquire` is check + record in one locked step (one call is about to
   happen: it always counts 1 request plus the --tokens/--chars/--units
@@ -36,6 +49,7 @@ Usage:
   governor.py acquire --provider groq [--tokens N] [--chars N] [--units N]
   governor.py record --provider groq [--tokens N] [--requests N] [--chars N] [--units N]
   governor.py mark-cooled --provider groq --reason "HTTP 429" [--until midnight|next-hour|SECONDS]
+  ("midnight" = the next daily boundary, 19:00 Toronto time)
   governor.py clear-cooled --provider groq
   governor.py video-may-start
   governor.py video-started --job job-20261123-150439
@@ -54,6 +68,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG = os.path.join(HERE, "governor-config.json")
 DEFAULT_LEDGER = os.path.join(HERE, "usage-ledger.json")
 TZ = ZoneInfo("America/Toronto")
+
+# Daily-window boundary (Rishi 2026-11-27): the daily window starts at
+# 19:00 Toronto time. DAY_BOUNDARY is the ledger marker stamped on
+# every ledger written under this convention; a ledger without it was
+# written under the old Toronto-midnight convention and gets its daily
+# counters rolled over once on first use (see Ledger.__enter__).
+DAY_BOUNDARY_HOUR = 19
+DAY_BOUNDARY = "19:00"
+
+# Test seam: --now overrides the clock (see main()). Production runs
+# never pass it; tests use it to pin "now" at a boundary.
+_NOW_OVERRIDE = None
 
 # Built-in fallback when the config file is missing/corrupt: the daily
 # video cap only, no per-provider numeric budgets (429-cooldowns still
@@ -86,7 +112,25 @@ def log(msg):
 
 
 def now_toronto():
+    if _NOW_OVERRIDE is not None:
+        return _NOW_OVERRIDE
     return datetime.now(TZ)
+
+
+def day_window_label(now):
+    """Label of the 19:00-anchored daily window containing `now`.
+
+    The window starts at 19:00 Toronto time and runs to 19:00 the
+    next day; it is labelled by its start date, so the window starting
+    19:00 Nov 28 is "2026-11-28". Before 19:00 the label is
+    yesterday's date (00:05 Nov 28 is in the window labelled
+    "2026-11-27"). At exactly 19:00 the new window starts.
+    """
+    start = now.replace(hour=DAY_BOUNDARY_HOUR, minute=0, second=0,
+                        microsecond=0)
+    if now < start:
+        start -= timedelta(days=1)
+    return start.strftime("%Y-%m-%d")
 
 
 def backup_corrupt(path):
@@ -104,9 +148,11 @@ def backup_corrupt(path):
 
 
 def window_keys(now):
-    """Window keys for the current Toronto time."""
+    """Window keys for the current Toronto time. The "day" key is the
+    19:00-anchored window label (see day_window_label); "hour",
+    "minute" and "month" are unchanged calendar windows."""
     return {
-        "day": now.strftime("%Y-%m-%d"),
+        "day": day_window_label(now),
         "hour": now.strftime("%Y-%m-%dT%H"),
         "minute": now.strftime("%Y-%m-%dT%H:%M"),
         "month": now.strftime("%Y-%m"),
@@ -114,14 +160,18 @@ def window_keys(now):
 
 
 def next_boundary(now, window):
-    """Next reset instant (Toronto time) for a window kind."""
+    """Next reset instant (Toronto time) for a window kind. The daily
+    boundary is the next 19:00; at exactly 19:00 that is tomorrow."""
     if window == "minute":
         return (now.replace(second=0, microsecond=0) + timedelta(minutes=1))
     if window == "hour":
         return now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
     if window == "day":
-        return (now.replace(hour=0, minute=0, second=0, microsecond=0)
-                + timedelta(days=1))
+        nxt = now.replace(hour=DAY_BOUNDARY_HOUR, minute=0, second=0,
+                          microsecond=0)
+        if nxt <= now:
+            nxt += timedelta(days=1)
+        return nxt
     if window == "month":
         first = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         nxt = first + timedelta(days=32)
@@ -170,7 +220,8 @@ def fresh_provider_state():
 
 
 def fresh_ledger():
-    return {"version": 1, "videos_today": {"date": "", "jobs": []},
+    return {"version": 1, "day_boundary": DAY_BOUNDARY,
+            "videos_today": {"date": "", "jobs": []},
             "providers": {}}
 
 
@@ -204,6 +255,34 @@ class Ledger:
         self.data.setdefault("version", 1)
         self.data.setdefault("videos_today", {"date": "", "jobs": []})
         self.data.setdefault("providers", {})
+        # One-time migration (2026-11-27): a ledger without the
+        # day_boundary marker was written under the old
+        # Toronto-midnight convention. Its stored day labels are
+        # calendar dates, which cannot be mapped onto 19:00-anchored
+        # windows — a record stamped "2026-11-28" at 00:05 belongs to
+        # the window labelled "2026-11-27", but the label alone cannot
+        # say so — so the daily counters roll over once and the marker
+        # is stamped. After that, plain label comparison governs.
+        if self.data.get("day_boundary") != DAY_BOUNDARY:
+            # A structurally corrupt ledger (videos_today not a dict)
+            # skips the migration: the command fails open on its own
+            # shape, exactly as before this change.
+            vt = self.data.get("videos_today")
+            providers = self.data.get("providers")
+            if isinstance(vt, dict) and isinstance(providers, dict):
+                keys = window_keys(now_toronto())
+                self.data["day_boundary"] = DAY_BOUNDARY
+                vt["date"] = keys["day"]
+                vt["jobs"] = []
+                for st in providers.values():
+                    if isinstance(st, dict):
+                        st["day"] = keys["day"]
+                        st["day_tokens"] = 0
+                        st["day_requests"] = 0
+                        st["day_units"] = 0
+                log("governor: ledger migrated to the 19:00 daily boundary "
+                    "(was Toronto-midnight convention); daily counters reset "
+                    "to the fresh window")
         return self
 
     def __exit__(self, *exc):
@@ -494,7 +573,7 @@ def cmd_video_may_start(args, cfg):
             tts_n, tts_total = stage_available(cfg, led, "tts", now)
     except Exception as e:
         return fail_open(f"video-may-start failed: {e}")
-    if count >= cap:
+    if count >= cap and not getattr(args, "short", False):
         return emit({"allowed": False,
                      "reason": f"daily video cap reached ({count}/{cap})",
                      "resets_at": iso(next_boundary(now, "day")),
@@ -502,6 +581,11 @@ def cmd_video_may_start(args, cfg):
                      "script_legs_available": script_n,
                      "image_legs_available": image_n,
                      "tts_legs_available": tts_n}, 1)
+    if count >= cap and getattr(args, "short", False):
+        # Short-first (playbook #3): a breaking-news Short is not a
+        # long-form video and never consumes the daily long-form slot.
+        # Provider budgets (script/image/TTS legs) still gate below.
+        log(f"governor: video-may-start --short — daily video cap reached ({count}/{cap}) but skipped for a Short; provider budgets still apply")
     if script_n == 0:
         return emit({"allowed": False,
                      "reason": "all script legs cooled or over budget",
@@ -603,9 +687,13 @@ def cmd_status(args, cfg):
 
 
 def main(argv):
+    global _NOW_OVERRIDE
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", default=DEFAULT_CONFIG)
     p.add_argument("--ledger", default=DEFAULT_LEDGER)
+    # Test seam: pin "now" (ISO 8601, e.g. 2026-11-28T19:05:00-05:00).
+    # Naive values are read as Toronto time. Production never passes it.
+    p.add_argument("--now", default=None)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     for name in ("check", "acquire", "record"):
@@ -624,7 +712,9 @@ def main(argv):
     sp = sub.add_parser("clear-cooled")
     sp.add_argument("--provider", required=True)
 
-    sub.add_parser("video-may-start")
+    sp = sub.add_parser("video-may-start")
+    sp.add_argument("--short", action="store_true",
+                    help="Short-only prep (playbook #3): skip the daily long-form video cap — a Short never consumes the long-form slot. Provider budgets (script/image/TTS legs) still apply.")
 
     sp = sub.add_parser("video-started")
     sp.add_argument("--job", required=True)
@@ -634,6 +724,11 @@ def main(argv):
 
     args = p.parse_args(argv)
     cfg = load_config(args.config)
+    if args.now:
+        parsed = datetime.fromisoformat(args.now)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=TZ)
+        _NOW_OVERRIDE = parsed
     try:
         if args.cmd == "check":
             return cmd_check(args, cfg)

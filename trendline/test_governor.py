@@ -69,20 +69,25 @@ class GovernorTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def gov(self, *args, expect=0):
-        r = subprocess.run(
-            [sys.executable, GOVERNOR, "--config", self.config,
-             "--ledger", self.ledger, *args],
-            capture_output=True, text=True, timeout=30)
+    def gov(self, *args, expect=0, now=None):
+        cmd = [sys.executable, GOVERNOR, "--config", self.config,
+               "--ledger", self.ledger]
+        if now is not None:
+            # --now pins the governor clock (ISO 8601) for boundary tests.
+            cmd += ["--now", now]
+        cmd += list(args)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, expect,
                          f"gov {args} -> rc {r.returncode}: {r.stdout} {r.stderr}")
         return json.loads(r.stdout) if r.stdout.strip() else {}
 
-    def gov_raw(self, *args):
-        return subprocess.run(
-            [sys.executable, GOVERNOR, "--config", self.config,
-             "--ledger", self.ledger, *args],
-            capture_output=True, text=True, timeout=30)
+    def gov_raw(self, *args, now=None):
+        cmd = [sys.executable, GOVERNOR, "--config", self.config,
+               "--ledger", self.ledger]
+        if now is not None:
+            cmd += ["--now", now]
+        cmd += list(args)
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
 
     def read_ledger(self):
         with open(self.ledger) as f:
@@ -105,7 +110,7 @@ class GovernorTest(unittest.TestCase):
                        expect=1)
         self.assertFalse(out["allowed"])
         self.assertIn("tokens_per_day", out["reason"])
-        self.assertIsNotNone(out["resets_at"])  # next midnight Toronto
+        self.assertIsNotNone(out["resets_at"])  # next 19:00 boundary
         # The minute bucket also binds: a 1,000-token call right now would
         # take the minute to 9,000 > 8,000, so it waits for the next minute.
         out = self.gov("acquire", "--provider", "groq", "--tokens", "1000",
@@ -122,11 +127,18 @@ class GovernorTest(unittest.TestCase):
         self.assertTrue(out["allowed"])
 
     def test_daily_rollover_zeroes_yesterday_counters(self):
-        # Craft a ledger as if yesterday ended at 9,999/10,000 tokens.
-        yday = (now() - timedelta(days=1)).strftime("%Y-%m-%d")
-        led = {"version": 1, "videos_today": {"date": yday, "jobs": ["a"]},
+        # Craft a ledger as if it ended at 9,999/10,000 tokens two days
+        # ago. Two days back is a stale window label at any time of day
+        # — with the 19:00 boundary, yesterday's date can still be the
+        # current window's label before 19:00, so it must not be used
+        # as the "stale" stamp. The marker says this ledger already
+        # uses the 19:00 convention, so the rollover here is the plain
+        # label comparison, not the one-time migration.
+        stale = (now() - timedelta(days=2)).strftime("%Y-%m-%d")
+        led = {"version": 1, "day_boundary": "19:00",
+               "videos_today": {"date": stale, "jobs": ["a"]},
                "providers": {"groq": {
-                   "day": yday, "day_tokens": 9999, "day_requests": 99,
+                   "day": stale, "day_tokens": 9999, "day_requests": 99,
                    "day_units": 0, "hour": "", "hour_requests": 0,
                    "minute": "", "minute_tokens": 0, "minute_requests": 0,
                    "month": "", "month_requests": 0, "month_chars": 0,
@@ -141,7 +153,8 @@ class GovernorTest(unittest.TestCase):
 
     def test_monthly_rollover_zeroes_last_month_chars(self):
         last = (now().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
-        led = {"version": 1, "videos_today": {"date": "", "jobs": []},
+        led = {"version": 1, "day_boundary": "19:00",
+               "videos_today": {"date": "", "jobs": []},
                "providers": {"azure-tts": {
                    "day": "", "day_tokens": 0, "day_requests": 0,
                    "day_units": 0, "hour": "", "hour_requests": 0,
@@ -195,9 +208,12 @@ class GovernorTest(unittest.TestCase):
         self.assertFalse(out["allowed"])
         self.assertTrue(out["cooled"])
         self.assertIn("429", out["reason"])
-        # Resets at next midnight Toronto (date part is tomorrow).
-        tomorrow = (now() + timedelta(days=1)).strftime("%Y-%m-%d")
-        self.assertTrue(out["resets_at"].startswith(tomorrow))
+        # "midnight" now means the next 19:00 daily boundary: today
+        # 19:00 when run before 19:00, tomorrow 19:00 once past it.
+        current = now()
+        expected = (current if current.hour < 19
+                    else current + timedelta(days=1)).strftime("%Y-%m-%d")
+        self.assertTrue(out["resets_at"].startswith(expected))
         # Clearing restores the leg.
         self.gov("clear-cooled", "--provider", "groq")
         out = self.gov("check", "--provider", "groq")
@@ -214,7 +230,8 @@ class GovernorTest(unittest.TestCase):
 
     def test_expired_cooldown_clears_on_access(self):
         past = (now() - timedelta(seconds=60)).isoformat()
-        led = {"version": 1, "videos_today": {"date": "", "jobs": []},
+        led = {"version": 1, "day_boundary": "19:00",
+               "videos_today": {"date": "", "jobs": []},
                "providers": {"groq": {
                    "day": "", "day_tokens": 0, "day_requests": 0,
                    "day_units": 0, "hour": "", "hour_requests": 0,
@@ -244,14 +261,38 @@ class GovernorTest(unittest.TestCase):
         self.assertIn("daily video cap", out["reason"])
         self.assertEqual(out["videos_today"], 1)
         self.assertEqual(out["cap"], 1)
-        # Yesterday's jobs do not count today.
+        # A window label two days back is stale at any time of day —
+        # with the 19:00 boundary, yesterday's date can still be the
+        # current window's label before 19:00.
         data = self.read_ledger()
-        yday = (now() - timedelta(days=1)).strftime("%Y-%m-%d")
-        data["videos_today"]["date"] = yday
+        stale = (now() - timedelta(days=2)).strftime("%Y-%m-%d")
+        data["videos_today"]["date"] = stale
         self.write_ledger(data)
         out = self.gov("video-may-start")
         self.assertTrue(out["allowed"])
         self.assertEqual(out["videos_today"], 0)
+
+    def test_video_may_start_short_skips_video_cap(self):
+        # Playbook #3 (Rishi 2026-11-28): a breaking-news Short never
+        # consumes the daily long-form slot — may-start --short allows
+        # even when videos_today is at the cap (1/1), while the plain
+        # gate still denies.
+        self.gov("video-started", "--job", "job-20261123-000001")
+        out = self.gov("video-may-start", expect=1)
+        self.assertFalse(out["allowed"])
+        self.assertIn("daily video cap", out["reason"])
+        out = self.gov("video-may-start", "--short")
+        self.assertTrue(out["allowed"])
+        self.assertEqual(out["videos_today"], 1)
+        self.assertEqual(out["cap"], 1)
+
+    def test_video_may_start_short_still_denies_when_no_script_legs(self):
+        # --short skips only the video cap, not the provider budgets.
+        self.gov("mark-cooled", "--provider", "groq",
+                 "--reason", "HTTP 429", "--until", "midnight")
+        out = self.gov("video-may-start", "--short", expect=1)
+        self.assertFalse(out["allowed"])
+        self.assertIn("script legs", out["reason"])
 
     def test_VideoStarted_LogsJobCountAndCap(self):
         # L40: a successful video-started used to be invisible (no log()
@@ -296,6 +337,132 @@ class GovernorTest(unittest.TestCase):
         out = self.gov("video-may-start", expect=1)
         self.assertFalse(out["allowed"])
         self.assertIn("image legs", out["reason"])
+
+    # --------------------------------------- 19:00 daily boundary (2026-11-27)
+    def test_day_window_label_at_1900_boundaries(self):
+        # The window label is the start date: 18:59 and 00:05 are in
+        # the window that started 19:00 the previous day; 19:00, 19:05
+        # and 23:59 are in the window that started 19:00 today.
+        # Probed end-to-end via `status --json`, which reports the label.
+        cases = [
+            ("2026-11-28T18:59:00-05:00", "2026-11-27"),
+            ("2026-11-28T19:00:00-05:00", "2026-11-28"),
+            ("2026-11-28T19:05:00-05:00", "2026-11-28"),
+            ("2026-11-28T00:05:00-05:00", "2026-11-27"),
+            ("2026-11-28T23:59:00-05:00", "2026-11-28"),
+        ]
+        for pinned, label in cases:
+            out = self.gov("status", "--json", now=pinned)
+            self.assertEqual(out["date"], label, f"now={pinned}")
+
+    def test_next_daily_boundary_is_1900(self):
+        # mark-cooled --until midnight parks until the NEXT 19:00:
+        # 18:00 cools to 19:00 the same day; 19:05 cools to 19:00 the
+        # next day.
+        self.gov("mark-cooled", "--provider", "groq", "--reason", "HTTP 429",
+                 "--until", "midnight", now="2026-11-28T18:00:00-05:00")
+        st = self.read_ledger()["providers"]["groq"]
+        self.assertEqual(st["cooled_until"], "2026-11-28T19:00:00-05:00")
+        self.gov("clear-cooled", "--provider", "groq")
+        self.gov("mark-cooled", "--provider", "groq", "--reason", "HTTP 429",
+                 "--until", "midnight", now="2026-11-28T19:05:00-05:00")
+        st = self.read_ledger()["providers"]["groq"]
+        self.assertEqual(st["cooled_until"], "2026-11-29T19:00:00-05:00")
+
+    def test_video_cap_rolls_at_1900_not_midnight(self):
+        # A job recorded at 18:59 Nov 28 is in the window labelled
+        # "2026-11-27"; the 19:05 prep is a fresh window and must be
+        # allowed, and a second prep at 20:00 in that window denied.
+        self.gov("video-started", "--job", "job-20261128-185900",
+                 now="2026-11-28T18:59:00-05:00")
+        out = self.gov("video-may-start", now="2026-11-28T19:05:00-05:00")
+        self.assertTrue(out["allowed"])
+        self.assertEqual(out["videos_today"], 0)
+        self.gov("video-started", "--job", "job-20261128-190500",
+                 now="2026-11-28T19:05:00-05:00")
+        out = self.gov("video-may-start", expect=1,
+                       now="2026-11-28T20:00:00-05:00")
+        self.assertFalse(out["allowed"])
+        self.assertIn("daily video cap", out["reason"])
+        self.assertEqual(out["videos_today"], 1)
+        # And midnight is NOT a boundary any more: a job recorded at
+        # 19:05 Nov 28 still counts at 00:30 Nov 29 (same window).
+        out = self.gov("video-may-start", expect=1,
+                       now="2026-11-29T00:30:00-05:00")
+        self.assertFalse(out["allowed"])
+        self.assertEqual(out["videos_today"], 1)
+
+    def test_provider_day_counter_rolls_at_1900(self):
+        # Cloudflare at 9,999/10,000 in the window labelled
+        # "2026-11-27": a 173-unit image at 18:59 Nov 28 is still in
+        # that window and must be denied; at 19:05 the window has
+        # rolled and it fits.
+        led = {"version": 1, "day_boundary": "19:00",
+               "videos_today": {"date": "", "jobs": []},
+               "providers": {"cloudflare": {
+                   "day": "2026-11-27", "day_tokens": 0, "day_requests": 0,
+                   "day_units": 9999, "hour": "", "hour_requests": 0,
+                   "minute": "", "minute_tokens": 0, "minute_requests": 0,
+                   "month": "", "month_requests": 0, "month_chars": 0,
+                   "last_request_at": None, "cooled_until": None,
+                   "cooled_reason": None}}}
+        self.write_ledger(led)
+        out = self.gov("acquire", "--provider", "cloudflare",
+                       "--units", "173", expect=1,
+                       now="2026-11-28T18:59:00-05:00")
+        self.assertFalse(out["allowed"])
+        self.assertIn("units_per_day", out["reason"])
+        out = self.gov("acquire", "--provider", "cloudflare",
+                       "--units", "173", now="2026-11-28T19:05:00-05:00")
+        self.assertTrue(out["allowed"])
+        data = self.read_ledger()
+        self.assertEqual(data["providers"]["cloudflare"]["day"], "2026-11-28")
+        self.assertEqual(data["providers"]["cloudflare"]["day_units"], 173)
+
+    def test_transition_old_convention_ledger_rolls_over(self):
+        # The real transition (2026-11-27/28): the Ariana prep ran at
+        # 00:05 Nov 28 under the old Toronto-midnight convention, so
+        # the ledger says videos_today date "2026-11-28" with the job
+        # recorded — and carries no day_boundary marker. Under the new
+        # convention that stored label is unmappable (00:05 Nov 28 is
+        # in the window labelled "2026-11-27"), so the first command
+        # after the change must roll the daily counters over once:
+        # the 19:05 prep is ALLOWED, and a second prep at 20:00 in
+        # the same fresh window is DENIED.
+        led = {"version": 1,
+               "videos_today": {"date": "2026-11-28",
+                                "jobs": ["job-20261128-000500"]},
+               "providers": {"cloudflare": {
+                   "day": "2026-11-28", "day_tokens": 0, "day_requests": 43,
+                   "day_units": 8192, "hour": "", "hour_requests": 0,
+                   "minute": "", "minute_tokens": 0, "minute_requests": 0,
+                   "month": "", "month_requests": 0, "month_chars": 0,
+                   "last_request_at": None, "cooled_until": None,
+                   "cooled_reason": None},
+                   "groq": {
+                   "day": "2026-11-28", "day_tokens": 21000,
+                   "day_requests": 3, "day_units": 0, "hour": "",
+                   "hour_requests": 0, "minute": "", "minute_tokens": 0,
+                   "minute_requests": 0, "month": "", "month_requests": 0,
+                   "month_chars": 0, "last_request_at": None,
+                   "cooled_until": None, "cooled_reason": None}}}
+        self.write_ledger(led)
+        out = self.gov("video-may-start", now="2026-11-28T19:05:00-05:00")
+        self.assertTrue(out["allowed"])
+        self.assertEqual(out["videos_today"], 0)
+        data = self.read_ledger()
+        self.assertEqual(data["day_boundary"], "19:00")
+        self.assertEqual(data["videos_today"]["date"], "2026-11-28")
+        self.assertEqual(data["videos_today"]["jobs"], [])
+        self.assertEqual(data["providers"]["cloudflare"]["day_units"], 0)
+        self.assertEqual(data["providers"]["groq"]["day_tokens"], 0)
+        self.gov("video-started", "--job", "job-20261128-190500",
+                 now="2026-11-28T19:05:00-05:00")
+        out = self.gov("video-may-start", expect=1,
+                       now="2026-11-28T20:00:00-05:00")
+        self.assertFalse(out["allowed"])
+        self.assertIn("daily video cap", out["reason"])
+        self.assertEqual(out["videos_today"], 1)
 
     # --------------------------------------------------------- fail-open ---
     def test_fail_open_on_missing_config(self):

@@ -21,3 +21,28 @@
 - 2026-11-27: Drake’s Unauthorized Rice University Shoot – The Inside Story
 - 2026-11-27: Drake’s Unauthorized Rice University Shoot – The Inside Story
 - 2026-11-27: Drake’s Unauthorized Rice University Shoot – The Inside Story
+- 2026-11-28: Drake's Rice Shoot Was a Marketing Masterstroke, Fans Say
+- 2026-11-28: Focker-in-Law Got 32% — But Critics Say Ariana Grande Steals It
+- 2026-11-28: Focker-in-Law Got 32% — But Critics Say Ariana Grande Steals It
+- 2026-11-28: Focker-in-Law Got 32% — But Critics Say Ariana Grande Steals It
+- 2026-11-29: Focker-in-Law Got 32% — But Critics Say Ariana Grande Steals It
+- 2026-11-29: Focker-in-Law Got 32% — But Critics Say Ariana Grande Steals It
+- 2026-11-29: Taylor Swift: Vanity Fair's 'Mastermind' Exposé — Why It Exploded
+- 2026-11-30: Dwayne Johnson's Houston Tribute: A Moment Fans Won't Forget
+- 2026-12-01: Taylor Swift: Vanity Fair's 'Mastermind' Exposé — Why It Exploded
+- 2026-12-01: Selena Gomez's $1.2M Case Dropped — Her Show Returns Dec 8
+- 2026-12-01: Dwayne Johnson's Houston Tribute: A Moment Fans Won't Forget
+- 2026-12-02: Selena Gomez's $1.2M Lawsuit Dismissed — Investors Walk Away
+- 2026-12-02: Selena Gomez's $1.2M Lawsuit Dismissed — Investors Walk Away
+- 2026-12-02: Taylor Swift: Vanity Fair's 'Mastermind' Exposé — Why It Exploded
+- 2026-12-02: Selena Gomez's $1.2M Lawsuit Dismissed — Investors Walk Away
+- 2026-12-02: Dwayne Johnson's Houston Tribute: A Moment Fans Won't Forget
+- 2026-12-02: Focker-in-Law Got 32% — But Critics Say Ariana Grande Steals It
+- 2026-12-02: Trump Claims FBI Hack Could Reveal a Russia “Hoax” – What’s Really Happening? #Shorts
+- 2026-12-02: GTA 6 Drops: Rockstar’s New Vice City Is Here – What It Means #Shorts
+- 2026-12-02: Ukraine’s Hidden Reach: Drones Strike Russian Ships in Libya – What It Means
+- 2026-12-02: COP31 Collapses: Why the World Walked Away From a Climate Deal
+- 2026-12-02: Cristiano Ronaldo Hangs Up Portugal Boots - A Legendary Farewell
+- 2026-12-02: Lionel Messi’s MLS Playoff Chase: The Big Change That Could Define His Final Year
+- 2026-12-02: Drake’s Unauthorized Rice University Shoot – The Inside Story
+- 2026-12-02: Drake's Rice Shoot Was a Marketing Masterstroke, Fans Say

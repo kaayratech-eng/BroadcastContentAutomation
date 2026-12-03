@@ -9,7 +9,13 @@ sequence #2 ITEM 6: R5 (chapter-label abbreviations incl. Sen./Rep./
 Gov., quote-aware sentence end, BuildChapters re-fill to the 12 cap),
 R6 (canonical hashtags prefer line 2, trailing-only strip, floor guard
 keeps caption text) and B24 (boundary-only chunk invalidation hash in
-chunk_ranges.py).
+chunk_ranges.py), plus the six-fix batch (2026-12-01): BaseTags
+re-applied at sidecar-write time, Threads caption override +
+sentence/clause-boundary caption cuts with least-specific-hashtag
+dropping, the start-frame check wired into check_final()/verify_final()
+(missing star art fails a vertical finish), and the designed 1080x1920
+vertical thumbnail (ThumbnailBuilder word-picking, font fit, 320px
+mobile legibility check).
 
 Run:  python3 test_finish_chunks.py        (from production/)
 Exit code 0 = all pass. No network, no ffmpeg, no render — the tests
@@ -32,7 +38,6 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime, timezone
 from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -245,6 +250,75 @@ class ShortTitleTests(unittest.TestCase):
         self.assertLessEqual(len(fc.fit(title, 100)), 100)
         self.assertNotIn("#Shorts", fc.fit(title, 100))
 
+    # Fix #7 (Rishi 2026-11-28): the Short takes variant 2 when the
+    # prep applied the title pick; otherwise the plain script title.
+    def test_pick_short_title_uses_variant_2_when_pick_applied(self):
+        script = {"Title": "Winner Title Goes On The Long Form Video",
+                  "TitleVariants": ["Winner Title Goes On The Long Form Video",
+                                    "Second Variant Title For The Short Cut Here",
+                                    "Third Variant Title For Second Short"],
+                  "TitlePickApplied": True}
+        self.assertEqual(fc.pick_short_title(script),
+                         "Second Variant Title For The Short Cut Here")
+
+    def test_pick_short_title_trims_variant_2_to_sixty(self):
+        script = {"Title": "Winner Title Goes On The Long Form Video",
+                  "TitleVariants": ["Winner Title Goes On The Long Form Video",
+                                    "Second Variant Title That Is Far Too Long For A Short Feed Title At All",
+                                    "Third Variant Title For Second Short"],
+                  "TitlePickApplied": True}
+        title = fc.pick_short_title(script)
+        self.assertLessEqual(len(title), 60)
+        self.assertTrue(title.startswith("Second Variant Title"))
+
+    def test_pick_short_title_plain_title_when_pick_not_applied(self):
+        # Jobs prepped before fix #7 carry no pick flag: the Short keeps
+        # the plain title even when variants exist (legacy behaviour).
+        script = {"Title": "Winner Title Goes On The Long Form Video",
+                  "TitleVariants": ["Winner Title Goes On The Long Form Video",
+                                    "Second Variant Title For The Short Cut Here"],
+                  "TitlePickApplied": False}
+        self.assertEqual(fc.pick_short_title(script),
+                         "Winner Title Goes On The Long Form Video")
+        script_no_flag = {"Title": "Winner Title Goes On The Long Form Video",
+                          "TitleVariants": ["Winner Title Goes On The Long Form Video",
+                                            "Second Variant Title For The Short Cut Here"]}
+        self.assertEqual(fc.pick_short_title(script_no_flag),
+                         "Winner Title Goes On The Long Form Video")
+
+    def test_pick_short_title_short_first_takes_winner(self):
+        # Playbook #3 (Rishi 2026-11-28): Short-first — the Short IS the
+        # product, so it takes the title-pick winner (variants[0]).
+        script = {"Title": "Winner Title Goes On The Breaking Short Here",
+                  "TitleVariants": ["Winner Title Goes On The Breaking Short Here",
+                                    "Second Variant Title For The Short Cut Here",
+                                    "Third Variant Title For Second Short"],
+                  "TitlePickApplied": True,
+                  "ShortFirst": True}
+        self.assertEqual(fc.pick_short_title(script),
+                         "Winner Title Goes On The Breaking Short Here")
+
+    def test_pick_short_title_short_first_trims_winner_to_sixty(self):
+        script = {"Title": "Winner Title That Is Far Too Long For A Short Feed Title At All Here",
+                  "TitleVariants": ["Winner Title That Is Far Too Long For A Short Feed Title At All Here",
+                                    "Second Variant Title For The Short Cut Here"],
+                  "TitlePickApplied": True,
+                  "ShortFirst": True}
+        title = fc.pick_short_title(script)
+        self.assertLessEqual(len(title), 60)
+        self.assertTrue(title.startswith("Winner Title That Is Far Too Long"))
+
+    def test_pick_short_title_short_first_no_pick_uses_plain_title_sixty(self):
+        # Short-first without a pick: the plain title, trimmed to 60 (a
+        # Short's title must fit), not the 100-char long-form trim.
+        script = {"Title": "Plain Breaking Title That Is Far Too Long For A Short Feed Title At All",
+                  "TitleVariants": [],
+                  "TitlePickApplied": False,
+                  "ShortFirst": True}
+        title = fc.pick_short_title(script)
+        self.assertLessEqual(len(title), 60)
+        self.assertTrue(title.startswith("Plain Breaking Title"))
+
 
 class CanonicalHashtagTests(unittest.TestCase):
     def test_video3_description_returns_eight_hashtags(self):
@@ -308,6 +382,58 @@ class CanonicalHashtagTests(unittest.TestCase):
             max_hashtags=8, max_length=100)
         self.assertIn("Watch the full story here.", result)
 
+    def test_long_caption_cuts_at_sentence_boundary_not_mid_word(self):
+        # Fix 5: a caption that does not fit is cut at a sentence
+        # boundary (the last ".", "!", "?", ",", ";" , "—" or space at
+        # or before the room), never mid-word/mid-phrase.
+        caption = ("First sentence here. Second sentence runs long with "
+                   "many words that keep going on and on.")
+        result = fc.with_canonical_hashtags(
+            caption, ["#A", "#B"], max_hashtags=2, max_length=60)
+        self.assertEqual(
+            result, "First sentence here. Second sentence runs long with #A #B")
+        self.assertLessEqual(len(result), 60)
+
+    def test_boundary_cut_prefers_sentence_end(self):
+        # The room ends just past a period: the cut keeps the complete
+        # sentence and drops the rest, instead of fit()'s word cut.
+        caption = ("Selena Gomez wins big today. The court case everyone "
+                   "watched finally ended with a surprise twist nobody saw coming.")
+        result = fc.with_canonical_hashtags(
+            caption, ["#SpotlightNow", "#SelenaGomez"],
+            max_hashtags=2, max_length=58)
+        self.assertEqual(
+            result, "Selena Gomez wins big today. #SpotlightNow #SelenaGomez")
+        self.assertLessEqual(len(result), 58)
+
+    def test_boundary_cut_at_comma_and_em_dash(self):
+        caption = "Stars shine bright, crowds cheer loud, and the night goes on."
+        result = fc.with_canonical_hashtags(
+            caption, ["#Tag"], max_hashtags=1, max_length=30)
+        self.assertEqual(result, "Stars shine bright, #Tag")
+        caption2 = "One thing happened \u2014 then everything changed fast."
+        result2 = fc.with_canonical_hashtags(
+            caption2, ["#Tag"], max_hashtags=1, max_length=27)
+        self.assertEqual(result2, "One thing happened \u2014 #Tag")
+
+    def test_drops_least_specific_hashtags_until_it_fits(self):
+        # Fix 5: when a boundary cut would gut the caption (the only
+        # boundary in the room is the first sentence), the least
+        # specific (last) hashtags are dropped one at a time until the
+        # text fits — rather than truncating a word.
+        caption = "Done. " + "x" * 100 + " more words here to finish."
+        tags = ["#TagAAAA", "#TagBBBB", "#TagCCCC", "#TagDDDD"]
+        result = fc.with_canonical_hashtags(
+            caption, tags, max_hashtags=4, max_length=120)
+        self.assertLessEqual(len(result), 120)
+        # Only the most specific (first) tag survives; the rest were
+        # dropped from the end, and the kept text ends at a space
+        # boundary (the 100-x run is complete, not sliced mid-word).
+        self.assertEqual(fc.extract_hashtags(result), ["#TagAAAA"])
+        self.assertTrue(result.startswith("Done."))
+        self.assertTrue(result.endswith("x #TagAAAA"))
+        self.assertEqual(len(result), 115)
+
     def test_prefers_line_two_over_stuffing_line(self):
         # Line 2 is the intended hashtag line; a keyword-stuffing line
         # elsewhere must not win the max-count contest.
@@ -320,6 +446,139 @@ class CanonicalHashtagTests(unittest.TestCase):
         self.assertEqual(
             fc.extract_hashtags("#GTA6 rocks #gta6 and #Gaming"),
             ["#GTA6", "#Gaming"])
+
+
+class BaseTagsTests(unittest.TestCase):
+    # Fix 1: the brand BaseTags are re-applied at sidecar-write time
+    # (TrendlineNowProfile.BaseTags), so a panel hand-edit that
+    # stripped them from script["Tags"] cannot ship a video without
+    # them. Prepended, de-duplicated case-insensitively, normalized
+    # (lowercase, trimmed); the 500-char YouTube cap still applies
+    # after the prepend (trim_tags).
+
+    def test_base_tags_are_the_profile_list(self):
+        self.assertEqual(
+            fc.BASE_TAGS,
+            ["spotlight now", "bollywood", "hollywood", "celebrity news"])
+
+    def test_apply_base_tags_prepends_and_dedupes(self):
+        self.assertEqual(
+            fc.apply_base_tags(["gta6", "news"]),
+            ["spotlight now", "bollywood", "hollywood", "celebrity news",
+             "gta6", "news"])
+        # A script tag that already carries a brand tag (any case, any
+        # padding) does not duplicate it.
+        self.assertEqual(
+            fc.apply_base_tags(["  Spotlight Now ", "News"]),
+            ["spotlight now", "bollywood", "hollywood", "celebrity news",
+             "news"])
+        self.assertEqual(
+            fc.apply_base_tags(["BOLLYWOOD", "bollywood"]),
+            ["spotlight now", "bollywood", "hollywood", "celebrity news"])
+
+    def test_apply_base_tags_normalizes_case_and_trims(self):
+        self.assertEqual(
+            fc.apply_base_tags(["  GTA6  ", ""]),
+            ["spotlight now", "bollywood", "hollywood", "celebrity news",
+             "gta6"])
+        self.assertEqual(fc.apply_base_tags(None),
+                         ["spotlight now", "bollywood", "hollywood",
+                          "celebrity news"])
+
+    def test_base_tags_survive_the_500_char_cap(self):
+        # trim_tags applied after the prepend keeps the brand tags
+        # first and cuts the tail, never the brand.
+        tags = fc.trim_tags(fc.apply_base_tags(
+            ["a" * 120, "b" * 120, "c" * 120, "d" * 120, "e" * 120]))
+        self.assertEqual(tags[:4], fc.BASE_TAGS)
+        self.assertLessEqual(sum(len(t) + 1 for t in tags), 501)
+
+
+class ThumbnailHelperTests(unittest.TestCase):
+    # Fix 6, Python side: the designed vertical thumbnail's pure
+    # helpers mirror VideoGen/ThumbnailBuilder.cs (word-picking, font
+    # fit, 320px mobile legibility check).
+
+    def test_derive_overlay_words_selena_title(self):
+        title = "Selena Gomez's $1.2M Case Dropped \u2014 Her Show Returns Dec 8"
+        v1, v2, v3 = fc.derive_overlay_words(title)
+        self.assertEqual(v1, "DEC 8")          # last two: payoff/stakes
+        self.assertEqual(v2, "SELENA GOMEZ")   # first two: topic
+        self.assertEqual(v3, "DROPPED")        # longest single word (ties: earliest)
+        # With the star name given, its tokens are excluded.
+        v1s, v2s, v3s = fc.derive_overlay_words(title, "Selena Gomez")
+        self.assertEqual((v1s, v2s, v3s), ("DEC 8", "1 2M", "DROPPED"))
+
+    def test_derive_overlay_words_fallback_and_single_word(self):
+        self.assertEqual(fc.derive_overlay_words("The of and to"),
+                         ("SPOTLIGHT", "SPOTLIGHT", "SPOTLIGHT"))
+        self.assertEqual(fc.derive_overlay_words(""),
+                         ("SPOTLIGHT", "SPOTLIGHT", "SPOTLIGHT"))
+        self.assertEqual(fc.derive_overlay_words("Ronaldo"),
+                         ("RONALDO", "RONALDO", "RONALDO"))
+
+    def test_fit_thumbnail_font_size(self):
+        # "CRITICS LOVE HER" (16 chars) lands at 80px, as in C#.
+        self.assertEqual(fc.fit_thumbnail_font_size("CRITICS LOVE HER"), 80)
+        self.assertEqual(fc.fit_thumbnail_font_size("DEC 8"), 100)  # capped
+        self.assertEqual(fc.fit_thumbnail_font_size("x" * 30), 60)   # floored
+        self.assertEqual(fc.fit_thumbnail_font_size(""), 100)
+
+    def test_check_mobile_legibility(self):
+        height, passed = fc.check_mobile_legibility(60)
+        self.assertAlmostEqual(height, 60 * 0.73 * 320.0 / 1080, places=2)
+        self.assertTrue(passed)
+        # A small font fails: below 9px cap height at 320px wide.
+        height30, passed30 = fc.check_mobile_legibility(30)
+        self.assertLess(height30, 9.0)
+        self.assertFalse(passed30)
+        # The C# landscape canvas (1280px) computes the same way.
+        height1280, passed1280 = fc.check_mobile_legibility(100, 1280)
+        self.assertAlmostEqual(height1280, 100 * 0.73 * 0.25, places=2)
+        self.assertTrue(passed1280)
+
+    def test_build_vertical_thumbnail_missing_star_art_returns_none(self):
+        tmp = tempfile.mkdtemp(prefix="thumb-noart-")
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                result = fc.build_vertical_thumbnail(
+                    tmp, "Test Video", os.path.join(tmp, "test-video-en-short.mp4"))
+            self.assertIsNone(result)
+            self.assertIn("no star art", err.getvalue())
+            self.assertFalse(os.path.exists(
+                os.path.join(tmp, "test-video-en-short.thumb.jpg")))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_build_vertical_thumbnail_real_image(self):
+        # Full PIL build: star art in, 1080x1920 JPEG out, words +
+        # mobile check logged. Skipped where PIL is not installed
+        # (the voice venv has no PIL; system python3 has 10.2.0).
+        try:
+            from PIL import Image
+        except ImportError:
+            raise unittest.SkipTest("PIL not installed in this interpreter")
+        tmp = tempfile.mkdtemp(prefix="thumb-real-")
+        try:
+            art = os.path.join(tmp, "scene00-art.png")
+            Image.new("RGB", (1024, 1024), (200, 30, 40)).save(art)
+            final = os.path.join(tmp, "test-video-en-short.mp4")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                result = fc.build_vertical_thumbnail(
+                    tmp, "Selena Gomez's $1.2M Case Dropped \u2014 Her Show Returns Dec 8",
+                    final)
+            self.assertEqual(result, os.path.join(tmp, "test-video-en-short.thumb.jpg"))
+            self.assertTrue(os.path.exists(result))
+            with Image.open(result) as thumb:
+                self.assertEqual(thumb.size, (1080, 1920))
+                self.assertEqual(thumb.format, "JPEG")
+            log = out.getvalue()
+            self.assertIn("words='DEC 8'", log)
+            self.assertIn("mobile-check=PASS", log)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 class BoundaryHashTests(unittest.TestCase):
@@ -756,330 +1015,673 @@ class TestMainEarlyInputFailures(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-class SelectPayoffScenesTests(unittest.TestCase):
-    # Fix #5 rework — the 2nd Short is a payoff window ASSEMBLED from the
-    # job's own scenes: a contiguous run near the END of the video,
-    # strictly after the main Short's last scene, totalling
-    # [30, 59.5]s including the outro, with trailing closing/CTA scenes
-    # skipped so the window opens on a hook. Pure function — no ffmpeg,
-    # no files.
-    DRAKE_LANDSCAPE_PROPS = "/home/hatch/workspace/BroadcastContentAutomation/work/trendlinenow/job-20261127-193517/remotion-props-1920x1080.json"
-    DRAKE_SCRIPT = "/home/hatch/workspace/BroadcastContentAutomation/work/trendlinenow/job-20261127-193517/script.json"
-    DRAKE_VERTICAL_PROPS = "/home/hatch/workspace/BroadcastContentAutomation/work/trendlinenow/job-20261127-193517/remotion-props-1080x1920.json"
+class StartFrameHelperTests(unittest.TestCase):
+    # Pure helpers behind the Short start-frame check: the 8x8 average
+    # hash and the frame-0-vs-star-art comparison.
 
-    def _drake_inputs(self):
-        with open(self.DRAKE_LANDSCAPE_PROPS, encoding="utf-8") as f:
-            landscape_props = json.load(f)
-        with open(self.DRAKE_SCRIPT, encoding="utf-8") as f:
+    def test_ahash_bits_identical_and_different(self):
+        # Pure bit math: a uniform image hashes to 0 (nothing above the
+        # mean); flipping half the pixels above the mean sets those bits.
+        self.assertEqual(fc._ahash_bits([100] * 64), 0)
+        px = [0] * 32 + [255] * 32
+        bits = fc._ahash_bits(px)
+        self.assertEqual(bin(bits).count("1"), 32)
+        # Hamming distance between the two hashes is the whole 32 bits.
+        self.assertEqual(bin(bits ^ fc._ahash_bits([100] * 64)).count("1"), 32)
+
+    def test_check_short_start_frame_missing_inputs(self):
+        # Missing video / missing star art fail fast with a named reason
+        # and never touch ffmpeg.
+        ok, detail = fc.check_short_start_frame("/nonexistent/video.mp4", "/nonexistent/art.png")
+        self.assertFalse(ok)
+        self.assertIn("video missing", detail)
+        tmp = tempfile.mkdtemp(prefix="startframe-missing-")
+        try:
+            video = os.path.join(tmp, "v.mp4")
+            with open(video, "wb") as f:
+                f.write(b"mp4")
+            ok, detail = fc.check_short_start_frame(video, "/nonexistent/art.png")
+            self.assertFalse(ok)
+            self.assertIn("star art missing", detail)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+
+class StartFrameFaceTests(unittest.TestCase):
+    # Face-visibility check (Kylie 2026-12-02): the Short's frame 0 must
+    # show a detectable face FULLY inside the frame — the aHash only
+    # proves frame 0 IS the star art, and the vertical center-crop can
+    # cut the face off at an edge. Fixtures are frames extracted from
+    # the rejected Kylie cut (~/workspace/tmp/kylie-review-frames/).
+    # Each call takes ~3s (three Haar cascade passes at 1080x1920).
+    FRAMES = "/home/hatch/workspace/tmp/kylie-review-frames"
+
+    def _face(self, name):
+        path = os.path.join(self.FRAMES, name)
+        if not os.path.exists(path):
+            raise unittest.SkipTest(f"fixture {path} not found")
+        return fc.check_frame0_face(path)
+
+    def test_short_t0_face_cut_off_fails(self):
+        # THE Kylie defect: frame 0 is the real Kylie+Kendall photo but
+        # the face is cut off at the right edge — the Short opened on a
+        # faceless crop. Must FAIL, and the detail must say "cut off"
+        # (not just "no face") so the test proves the detector ran.
+        ok, detail = self._face("short-t0.jpg")
+        self.assertFalse(ok)
+        self.assertIn("cut off", detail)
+
+    def test_short_t5_same_scene_fails(self):
+        ok, detail = self._face("short-t5.jpg")
+        self.assertFalse(ok)
+        self.assertIn("cut off", detail)
+
+    def test_short_t15_faces_visible_passes(self):
+        ok, detail = self._face("short-t15.jpg")
+        self.assertTrue(ok)
+        self.assertIn("fully-visible", detail)
+
+    def test_short_t30_profile_face_passes(self):
+        # A profile face counts — the profile cascade must catch it.
+        ok, detail = self._face("short-t30.jpg")
+        self.assertTrue(ok)
+        self.assertIn("fully-visible", detail)
+
+    def test_short_t60_edge_face_fails(self):
+        # Only a tiny face at the very edge — fail-closed.
+        ok, detail = self._face("short-t60.jpg")
+        self.assertFalse(ok)
+        self.assertIn("cut off", detail)
+
+    def test_long_t0_faces_visible_passes(self):
+        # The long-form's frame 0 keeps both faces fully in frame.
+        ok, detail = self._face("long-t0.jpg")
+        self.assertTrue(ok)
+        self.assertIn("fully-visible", detail)
+
+    def test_missing_frame_fails_closed(self):
+        ok, detail = fc.check_frame0_face("/nonexistent/frame.jpg")
+        self.assertFalse(ok)
+        self.assertIn("missing", detail)
+
+
+class NamedPersonArtTests(unittest.TestCase):
+    # Named-person art-source gate (Kylie 2026-12-02): a scene whose
+    # narration names a specific person must show a VERIFIED photo of
+    # that person (Wikimedia Commons / manual). FLUX / Pexels / OVH art
+    # for a named-person scene is wrong-person art and errors.
+
+    KYLIE_JOB = "/home/hatch/workspace/BroadcastContentAutomation/work/trendlinenow/job-20261202-001629"
+
+    def _script(self, title, tags, scenes):
+        return {"Title": title, "Tags": tags, "Scenes": scenes}
+
+    def _scene(self, narration, art_source, kind="art"):
+        return {"Narration": narration, "ArtSource": art_source, "SceneKind": kind}
+
+    def test_flux_art_on_kylie_scene_fails(self):
+        script = self._script(
+            "Kylie Jenner — Timothée Chalamet Bailed on His Sister for Thanksgiving",
+            ["kylie jenner", "timothee chalamet"],
+            [self._scene("Kylie opened up on camera about the nickname.", "cloudflare-flux")])
+        findings = fc.check_named_person_art(script)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["scene"], 0)
+        self.assertEqual(findings[0]["person"], "kylie jenner")
+        self.assertIn("cloudflare-flux", findings[0]["message"])
+
+    def test_pexels_art_on_kylie_scene_fails(self):
+        script = self._script(
+            "Kylie Jenner — Timothée Chalamet Bailed on His Sister for Thanksgiving",
+            ["kylie jenner", "timothee chalamet"],
+            [self._scene("Kylie and Chalamet have been dating since 2023.", "pexels-stock")])
+        findings = fc.check_named_person_art(script)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["person"], "kylie jenner")
+
+    def test_commons_art_on_kylie_scene_passes(self):
+        script = self._script(
+            "Kylie Jenner — Timothée Chalamet Bailed on His Sister for Thanksgiving",
+            ["kylie jenner", "timothee chalamet"],
+            [self._scene("On live television, Timothée Chalamet admitted he bailed.", "wikimedia-commons")])
+        self.assertEqual(fc.check_named_person_art(script), [])
+
+    def test_manual_art_on_kylie_scene_passes(self):
+        script = self._script(
+            "Kylie Jenner — Timothée Chalamet Bailed on His Sister for Thanksgiving",
+            ["kylie jenner", "timothee chalamet"],
+            [self._scene("Kylie opened up on camera about the nickname.", "manual")])
+        self.assertEqual(fc.check_named_person_art(script), [])
+
+    def test_no_person_scene_with_flux_passes(self):
+        # Pronouns only — no person is named, so FLUX art is allowed.
+        script = self._script(
+            "Kylie Jenner — Timothée Chalamet Bailed on His Sister for Thanksgiving",
+            ["kylie jenner", "timothee chalamet"],
+            [self._scene("He said he was trying to make everyone happy.", "cloudflare-flux")])
+        self.assertEqual(fc.check_named_person_art(script), [])
+
+    def test_visual_scene_exempt(self):
+        # A chart/table scene depicts no person even when its narration
+        # names one.
+        script = self._script(
+            "Kylie Jenner — Timothée Chalamet Bailed on His Sister for Thanksgiving",
+            ["kylie jenner", "timothee chalamet"],
+            [self._scene("Kylie has 381 million followers.", "remotion-visual", kind="visual")])
+        self.assertEqual(fc.check_named_person_art(script), [])
+
+    def test_missing_art_source_fails_closed(self):
+        script = self._script(
+            "Kylie Jenner — Timothée Chalamet Bailed on His Sister for Thanksgiving",
+            ["kylie jenner", "timothee chalamet"],
+            [self._scene("Kylie opened up on camera about the nickname.", None)])
+        findings = fc.check_named_person_art(script)
+        self.assertEqual(len(findings), 1)
+        self.assertIn("missing", findings[0]["message"])
+
+    def test_chalamet_last_name_matches(self):
+        # A title person's last name matches when it is not a common word.
+        script = self._script(
+            "Kylie Jenner — Timothée Chalamet Bailed on His Sister for Thanksgiving",
+            ["kylie jenner", "timothee chalamet"],
+            [self._scene("Chalamet confirmed it on live television.", "pexels-stock")])
+        findings = fc.check_named_person_art(script)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["person"], "timothee chalamet")
+
+    def test_swift_last_name_not_matched_as_common_word(self):
+        # "swift" as an ordinary adjective must NOT flag a Taylor Swift
+        # scene — the surname is a common word.
+        script = self._script(
+            "Taylor Swift Announces a New Album",
+            ["taylor swift"],
+            [self._scene("A swift response followed the announcement.", "pexels-stock")])
+        self.assertEqual(fc.check_named_person_art(script), [])
+
+    def test_ranked_star_first_name_matches(self):
+        # Kendall Jenner is a ranked star — her first name alone matches.
+        script = self._script(
+            "Kylie Jenner — Timothée Chalamet Bailed on His Sister for Thanksgiving",
+            ["kylie jenner", "timothee chalamet"],
+            [self._scene("Kendall is in a relationship with Elordi.", "pexels-stock")])
+        findings = fc.check_named_person_art(script)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["person"], "kendall jenner")
+
+    def test_ranked_star_last_name_never_matches(self):
+        # Chris Brown is a ranked star, but his last name alone must
+        # never match — "Brown" is a common word. Only his full name
+        # or first name ("Chris") counts.
+        script = self._script(
+            "Kylie Jenner — Timothée Chalamet Bailed on His Sister for Thanksgiving",
+            ["kylie jenner", "timothee chalamet"],
+            [self._scene("She wore a brown dress to the event.", "pexels-stock")])
+        self.assertEqual(fc.check_named_person_art(script), [])
+
+    def test_ranked_star_full_name_matches(self):
+        script = self._script(
+            "Kylie Jenner — Timothée Chalamet Bailed on His Sister for Thanksgiving",
+            ["kylie jenner", "timothee chalamet"],
+            [self._scene("Chris Brown attended the party last night.", "pexels-stock")])
+        findings = fc.check_named_person_art(script)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["person"], "chris brown")
+
+    def test_missing_script_json_skips_gate(self):
+        ok, findings = fc.check_named_person_art_file("/nonexistent/job-dir")
+        self.assertTrue(ok)
+        self.assertEqual(findings, [])
+
+    def test_kylie_real_script_flags_wrong_person_art(self):
+        # The real Kylie job, FROZEN at its defective state: the live
+        # script.json was rewritten by the Kylie rebuild (Dec 2 23:24
+        # EST) with verified art, so it no longer exhibits the defects
+        # — this fixture (~/workspace/tmp/kylie-script-defective.json,
+        # a copy of the job's script.json.pre-expert-repair) is the
+        # pre-rebuild script. The gate must catch its wrong-person
+        # scenes — FLUX scenes 2/14/18 and Pexels scenes 42/55 — and
+        # must NOT flag the verified Commons scene 0, the no-name FLUX
+        # scene 4, or the FLUX scene 24 (which names nobody, "two
+        # juggernauts").
+        path = "/home/hatch/workspace/tmp/kylie-script-defective.json"
+        if not os.path.exists(path):
+            raise unittest.SkipTest(f"Kylie defective-script fixture not found at {path}")
+        with open(path, encoding="utf-8") as f:
             script = json.load(f)
-        with open(self.DRAKE_VERTICAL_PROPS, encoding="utf-8") as f:
-            vertical_props = json.load(f)
-        durations = [s["durationInSeconds"] for s in landscape_props["scenes"]]
-        narrations = [s.get("Narration") for s in script["Scenes"]]
-        return durations, vertical_props["outroSeconds"], narrations
-
-    def test_drake_payoff_window(self):
-        # Drake: 56 scenes, main Short covers vertical-props scenes
-        # 0..6, outro 10.878s. Trailing scenes 54 ("Follow
-        # @spotlightnowofficial...") and 55 (closing question + comments)
-        # are CTA, so the walk starts at scene 53 and accumulates
-        # backwards: 53+52+51+50+49 = 42.32s + 10.878s outro = 53.20s;
-        # adding scene 48 would reach 62.05s > 59.5s, so the window
-        # stops at 49..53 — disjoint from the main Short, self-contained,
-        # and within duration.
-        if not os.path.exists(self.DRAKE_LANDSCAPE_PROPS):
-            raise unittest.SkipTest("Drake landscape props not found")
-        durations, outro, narrations = self._drake_inputs()
-        scenes, reason = fc.select_payoff_scenes(durations, outro, 6, narrations)
-        self.assertIsNone(reason)
-        self.assertEqual(scenes, [49, 50, 51, 52, 53])
-        self.assertTrue(all(s > 6 for s in scenes))
-        total = sum(durations[s] for s in scenes) + outro
-        self.assertAlmostEqual(total, 53.20, places=2)
-        self.assertGreaterEqual(total, 30)
-        self.assertLessEqual(total, 59.5)
-
-    def test_drake_window_opens_on_story_beat_not_cta(self):
-        # The window must not end on the follow prompt / closing
-        # question: scenes 54 and 55 are skipped even though they are
-        # the last scenes in the video.
-        if not os.path.exists(self.DRAKE_SCRIPT):
-            raise unittest.SkipTest("Drake script not found")
-        _, _, narrations = self._drake_inputs()
-        self.assertTrue(fc._is_closing_cta(narrations[54]))
-        self.assertTrue(fc._is_closing_cta(narrations[55]))
-        self.assertFalse(fc._is_closing_cta(narrations[53]))
-
-    def test_overlap_guard_blocks_window_when_main_short_covers_all(self):
-        # 11 scenes x 7s, main Short covers 0..10: no scene is left.
-        scenes, reason = fc.select_payoff_scenes([7.0] * 11, 10.0, 10)
-        self.assertIsNone(scenes)
-        self.assertIn("no scene is left", reason)
-
-    def test_backwards_walk_stops_at_59_5s(self):
-        # 20 scenes x 8s, outro 10s, main Short covers scene 0: the walk
-        # takes 6 scenes (48s + 10s = 58s); a 7th would reach 66s.
-        scenes, reason = fc.select_payoff_scenes([8.0] * 20, 10.0, 0)
-        self.assertIsNone(reason)
-        self.assertEqual(scenes, [14, 15, 16, 17, 18, 19])
-        self.assertAlmostEqual(sum(8.0 for _ in scenes) + 10.0, 58.0)
-
-    def test_window_too_short_is_no_cut(self):
-        # Only 3 scenes after the main Short, 5s each: 15s + 10s outro
-        # = 25s < 30s even taking every available scene.
-        scenes, reason = fc.select_payoff_scenes([5.0] * 4, 10.0, 0)
-        self.assertIsNone(scenes)
-        self.assertIn("30", reason)
-
-    def test_trailing_cta_scenes_skipped(self):
-        # Scenes 6 (follow prompt) and 7 (closing question) are skipped;
-        # the window is scenes 1..5 (40s + 10s outro = 50s).
-        durations = [8.0] * 8
-        narrations = ["Story beat %d opens here. More follows." % i for i in range(6)]
-        narrations += ["Follow @spotlightnowofficial for a new star story every day.",
-                       "What is your favourite moment so far? Tell us all about it in the comments below."]
-        scenes, reason = fc.select_payoff_scenes(durations, 10.0, 0, narrations)
-        self.assertIsNone(reason)
-        self.assertEqual(scenes, [1, 2, 3, 4, 5])
-
-    def test_without_narrations_cta_is_not_skipped(self):
-        # The CTA skip needs narrations: without them the walk starts at
-        # the last scene as-is.
-        scenes, reason = fc.select_payoff_scenes([8.0] * 8, 10.0, 0)
-        self.assertIsNone(reason)
-        self.assertEqual(scenes, [2, 3, 4, 5, 6, 7])
-
-    def test_all_remaining_scenes_are_cta_is_no_cut(self):
-        durations = [8.0] * 4
-        narrations = ["Story beat opens here. More follows.",
-                      "Follow @spotlightnowofficial for more.",
-                      "Follow @spotlightnowofficial for more.",
-                      "What was your favourite part? Tell us in the comments below."]
-        scenes, reason = fc.select_payoff_scenes(durations, 10.0, 0, narrations)
-        self.assertIsNone(scenes)
-        self.assertIn("closing/CTA", reason)
-
-    def test_single_scene_plus_outro_over_59_5s_is_no_cut(self):
-        scenes, reason = fc.select_payoff_scenes([8.0, 50.0], 10.0, 0)
-        self.assertIsNone(scenes)
-        self.assertIn("exceeds", reason)
-
-    def test_empty_durations_is_no_cut(self):
-        scenes, reason = fc.select_payoff_scenes([], 10.0, 0)
-        self.assertIsNone(scenes)
-        self.assertIn("no scenes", reason)
-
-    def test_missing_outro_is_no_cut(self):
-        scenes, reason = fc.select_payoff_scenes([8.0] * 10, 0, 0)
-        self.assertIsNone(scenes)
-        self.assertIn("outro", reason)
+        findings = fc.check_named_person_art(script, job_id="job-20261202-001629")
+        flagged = {f["scene"] for f in findings}
+        for scene in (2, 14, 18, 42, 55):
+            self.assertIn(scene, flagged, f"scene {scene} must be flagged")
+        for scene in (0, 4, 24):
+            self.assertNotIn(scene, flagged, f"scene {scene} must NOT be flagged")
+        self.assertEqual(len(findings), 5)
 
 
-class Short2HelperTests(unittest.TestCase):
-    # Pure helpers behind the assembled 2nd Short: composition
-    # durations from scene starts, ASS caption building, asset checks,
-    # CTA detection.
+class ImageRelevanceTests(unittest.TestCase):
+    # Image-relevance gate (Rishi 2026-12-02): every scene's image must
+    # be relevant to its narration and at least meet the storyline.
+    # Thresholds (calibrated live on the Kylie frames, see
+    # finish-chunks.py): score < 40 -> Error, 40-59 -> Warning,
+    # >= 60 -> pass. The fake-judge tests prove the gating; the live
+    # test proves the Gemini judge's verdicts on the real Kylie frames.
+    FRAMES = "/home/hatch/workspace/tmp/kylie-review-frames"
+    TITLE = "Kylie Jenner — Timothée Chalamet Bailed on His Sister for Thanksgiving"
 
-    def test_scene_composition_durations(self):
-        # 2 scenes (10s, 8s), outro 5s, 30fps, no brief/intro: starts
-        # 0 / 294 / 678; scene 0 = 9.8s (one 0.2s transition shared),
-        # scene 1 = (678 - 294 - 150 outro frames) / 30 = 7.8s.
-        props = {"scenes": [{"durationInSeconds": 10}, {"durationInSeconds": 8}],
-                 "briefScenes": [], "fps": 30, "introSeconds": 0,
-                 "outroSeconds": 5, "isCalm": False}
-        _, starts, _, fps, _ = fc.scene_starts(props)
-        self.assertEqual(fc.scene_composition_durations(starts, fps, 5), [9.8, 7.8])
+    def _make_job(self, tmp, scenes):
+        # scenes: list of dicts {narration, art (bytes|None), kind}.
+        # Writes sceneNN-art.png files + script.json; returns (job, script).
+        job = os.path.join(tmp, "job")
+        os.makedirs(job, exist_ok=True)
+        script = {"Title": self.TITLE, "Tags": ["kylie jenner"], "Scenes": []}
+        for i, sc in enumerate(scenes):
+            s = {"Narration": sc["narration"],
+                 "ArtSource": sc.get("art_source", "pexels-stock"),
+                 "SceneKind": sc.get("kind", "art")}
+            if sc.get("art") is not None:
+                name = f"scene{i:02d}-art.png"
+                with open(os.path.join(job, name), "wb") as f:
+                    f.write(sc["art"])
+                s["ImagePath"] = name
+            script["Scenes"].append(s)
+        with open(os.path.join(job, "script.json"), "w", encoding="utf-8") as f:
+            json.dump(script, f)
+        return job, script
 
-    def test_scene_composition_durations_no_outro(self):
-        # No outro: the last scene runs to total_frames, so it keeps its
-        # full 8.0s (only the shared transition with scene 0 is gone
-        # from scene 0's slot).
-        props = {"scenes": [{"durationInSeconds": 10}, {"durationInSeconds": 8}],
-                 "briefScenes": [], "fps": 30, "introSeconds": 0,
-                 "outroSeconds": 0, "isCalm": False}
-        _, starts, _, fps, _ = fc.scene_starts(props)
-        self.assertEqual(fc.scene_composition_durations(starts, fps, 0), [9.8, 8.0])
+    def _fake_judge(self, score, reason="test verdict"):
+        calls = []
 
-    def test_build_short2_ass_cumulative_word_reveal(self):
-        ass = fc.build_short2_ass(
-            ["One two three four five six seven.", "Second scene here now."],
-            [8.0, 4.0])
-        self.assertIn("DejaVu Sans,52", ass)
-        self.assertIn("PlayResY: 1920", ass)
-        dialogues = [line for line in ass.splitlines() if line.startswith("Dialogue:")]
-        self.assertEqual(len(dialogues), 3)  # 2 chunks + 1 chunk
-        self.assertIn("One two three four", dialogues[0])
-        self.assertIn("One two three four five six seven.", dialogues[1])
-        self.assertIn("Second scene here now.", dialogues[2])
-        # First chunk covers 0-4s of scene 0; second chunk 4-8s; scene 1
-        # starts at 8s.
-        self.assertIn("0:00:00.00,0:00:04.00", dialogues[0])
-        self.assertIn("0:00:04.00,0:00:08.00", dialogues[1])
-        self.assertIn("0:00:08.00,0:00:12.00", dialogues[2])
+        def judge(image_path, narration, story):
+            calls.append((image_path, narration, story))
+            return {"score": score, "relevant": score >= 60, "reason": reason}
 
-    def test_build_short2_ass_empty_narration_skipped(self):
-        ass = fc.build_short2_ass(["", "Some words here now."], [5.0, 4.0])
-        dialogues = [line for line in ass.splitlines() if line.startswith("Dialogue:")]
-        self.assertEqual(len(dialogues), 1)
-        self.assertIn("0:00:05.00,0:00:09.00", dialogues[0])
+        judge.calls = calls
+        return judge
 
-    def test_missing_short2_assets(self):
-        tmp = tempfile.mkdtemp(prefix="short2-assets-")
+    def test_score_below_40_is_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job, script = self._make_job(tmp, [
+                {"narration": "Traffic was five and a half hours.", "art": b"phone"},
+            ])
+            findings = fc.check_image_relevance(
+                script, job, judge=self._fake_judge(10, "a phone, not traffic"))
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0]["scene"], 0)
+            self.assertEqual(findings[0]["score"], 10)
+            self.assertEqual(findings[0]["severity"], "error")
+            self.assertIn("does not illustrate", findings[0]["message"])
+
+    def test_score_40_to_59_is_warning_not_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job, script = self._make_job(tmp, [
+                {"narration": "He spent the holiday with his girlfriend.", "art": b"woman"},
+            ])
+            findings = fc.check_image_relevance(
+                script, job, judge=self._fake_judge(45, "loosely related"))
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0]["severity"], "warning")
+            # A warning must not fail the finish.
+            ok, _ = fc.check_image_relevance_file(
+                job, judge=self._fake_judge(45, "loosely related"))
+            self.assertTrue(ok)
+
+    def test_score_60_plus_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job, script = self._make_job(tmp, [
+                {"narration": "Kylie Jenner spent Thanksgiving with Chalamet.", "art": b"kylie"},
+            ])
+            self.assertEqual(fc.check_image_relevance(
+                script, job, judge=self._fake_judge(75, "shows Kylie")), [])
+
+    def test_visual_scene_skipped(self):
+        # A Remotion chart/table has no image to judge — the judge must
+        # not be called for it.
+        judge = self._fake_judge(10, "must not be called")
+        with tempfile.TemporaryDirectory() as tmp:
+            job, script = self._make_job(tmp, [
+                {"narration": "Kylie has 381 million followers.", "art": None, "kind": "visual"},
+            ])
+            self.assertEqual(fc.check_image_relevance(script, job, judge=judge), [])
+            self.assertEqual(judge.calls, [])
+
+    def test_missing_art_skipped(self):
+        # No art file to judge — the image-exists check owns that
+        # failure, not the relevance gate.
+        judge = self._fake_judge(10, "must not be called")
+        with tempfile.TemporaryDirectory() as tmp:
+            job, script = self._make_job(tmp, [
+                {"narration": "Traffic was five and a half hours.", "art": None},
+            ])
+            self.assertEqual(fc.check_image_relevance(script, job, judge=judge), [])
+            self.assertEqual(judge.calls, [])
+
+    def test_judge_unavailable_warns_and_continues(self):
+        # The judge API is down: fail OPEN with a warning, never block
+        # the video on an infrastructure failure.
+        with tempfile.TemporaryDirectory() as tmp:
+            job, script = self._make_job(tmp, [
+                {"narration": "Traffic was five and a half hours.", "art": b"phone"},
+            ])
+            findings = fc.check_image_relevance(script, job, judge=lambda *a: None)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0]["severity"], "warning")
+            self.assertIsNone(findings[0]["score"])
+            ok, _ = fc.check_image_relevance_file(job, judge=lambda *a: None)
+            self.assertTrue(ok)
+
+    def test_cache_reuses_verdict(self):
+        # A second run with the same image + narration must not call
+        # the judge again — the cache is what keeps the finish backstop
+        # (and re-runs) from burning 57 more API calls.
+        judge = self._fake_judge(10, "a phone, not traffic")
+        with tempfile.TemporaryDirectory() as tmp:
+            job, script = self._make_job(tmp, [
+                {"narration": "Traffic was five and a half hours.", "art": b"phone"},
+            ])
+            fc.check_image_relevance(script, job, judge=judge)
+            self.assertEqual(len(judge.calls), 1)
+            findings = fc.check_image_relevance(script, job, judge=judge)
+            self.assertEqual(len(judge.calls), 1)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0]["severity"], "error")
+            self.assertTrue(os.path.exists(os.path.join(job, "relevance-cache.json")))
+
+    def test_cache_invalidated_when_image_changes(self):
+        # Swapping the art file must re-judge the scene — a stale
+        # verdict for a new image would be worse than no verdict.
+        judge = self._fake_judge(10, "a phone, not traffic")
+        with tempfile.TemporaryDirectory() as tmp:
+            job, script = self._make_job(tmp, [
+                {"narration": "Traffic was five and a half hours.", "art": b"phone"},
+            ])
+            fc.check_image_relevance(script, job, judge=judge)
+            with open(os.path.join(job, "scene00-art.png"), "wb") as f:
+                f.write(b"traffic-jam-photo")
+            fc.check_image_relevance(script, job, judge=judge)
+            self.assertEqual(len(judge.calls), 2)
+
+    def test_file_wrapper_error_fails_ok(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job, _ = self._make_job(tmp, [
+                {"narration": "Traffic was five and a half hours.", "art": b"phone"},
+            ])
+            ok, findings = fc.check_image_relevance_file(
+                job, judge=self._fake_judge(10, "a phone, not traffic"))
+            self.assertFalse(ok)
+            self.assertEqual(len(findings), 1)
+
+    def test_live_judge_catches_kylie_frames(self):
+        # THE calibration proof: the real Gemini judge on the real Kylie
+        # frames. Scene 1 (generic-couple illustration) must ERROR and
+        # scene 0 (Kylie+Kendall photo) must PASS. Skips (does not fail)
+        # when the judge API is unavailable — quota/overload is an
+        # infrastructure state, not a code failure. Takes ~20s (two
+        # judge calls with 6s pacing).
+        t0 = os.path.join(self.FRAMES, "long-t0.jpg")
+        t15 = os.path.join(self.FRAMES, "short-t15.jpg")
+        if not (os.path.exists(t0) and os.path.exists(t15)):
+            raise unittest.SkipTest("Kylie frame fixtures not found")
+        with tempfile.TemporaryDirectory() as tmp:
+            job = os.path.join(tmp, "job")
+            os.makedirs(job)
+            shutil.copy(t0, os.path.join(job, "scene00-art.png"))
+            shutil.copy(t15, os.path.join(job, "scene01-art.png"))
+            script = {"Title": self.TITLE, "Tags": ["kylie jenner"], "Scenes": [
+                {"Narration": "On live television, Timothée Chalamet just admitted he bailed on Thanksgiving with his own sister. He spent the holiday with his girlfriend, Kylie Jenner, instead.",
+                 "ArtSource": "wikimedia-commons", "SceneKind": "art", "ImagePath": "scene00-art.png"},
+                {"Narration": "He was supposed to spend the day with his sister Pauline in Santa Barbara, but the drive was five and a half hours. His sister understood, so he stayed in Palm Springs, then told Jimmy Kimmel why.",
+                 "ArtSource": "manual", "SceneKind": "art", "ImagePath": "scene01-art.png"},
+            ]}
+            with open(os.path.join(job, "script.json"), "w", encoding="utf-8") as f:
+                json.dump(script, f)
+            findings = fc.check_image_relevance(script, job)
+            if any(f.get("score") is None for f in findings):
+                raise unittest.SkipTest("Gemini judge unavailable (API down/quota) — cannot verify live verdicts")
+            by_scene = {f["scene"]: f for f in findings}
+            self.assertIn(1, by_scene, "the generic-couple illustration must be flagged")
+            self.assertEqual(by_scene[1]["severity"], "error")
+            self.assertLess(by_scene[1]["score"], 40)
+            self.assertNotIn(0, by_scene, "the Kylie+Kendall photo must pass")
+
+
+class CheckFinalStartFrameTests(unittest.TestCase):
+    # Fix: check_final() calls check_short_start_frame() for vertical
+    # finals and FAILS (return 1) when the star art is missing — it
+    # never skips. Landscape finals are unaffected.
+
+    def _write_final_set(self, tmp):
+        final = os.path.join(tmp, "test-video-en-short.mp4")
+        with open(final, "wb") as f:
+            f.write(b"mp4")
+        with open(os.path.splitext(final)[0] + ".json", "w") as f:
+            json.dump({"Title": "Test"}, f)
+        with open(os.path.splitext(final)[0] + ".srt", "w") as f:
+            f.write("1\n00:00:00,000 --> 00:00:01,000\nHello\n")
+        return final
+
+    def test_vertical_missing_star_art_fails(self):
+        tmp = tempfile.mkdtemp(prefix="checkfinal-noart-")
         try:
-            with open(os.path.join(tmp, "scene02-art.png"), "wb") as f:
-                f.write(b"png")
-            with open(os.path.join(tmp, "scene02.mp3"), "wb") as f:
-                f.write(b"mp3")
-            # scene02 complete; scene03 art present but mp3 missing.
-            with open(os.path.join(tmp, "scene03-art.png"), "wb") as f:
-                f.write(b"png")
-            missing = fc.missing_short2_assets(tmp, [2, 3])
-            self.assertEqual(missing, [os.path.join(tmp, "scene03.mp3")])
-            self.assertEqual(fc.missing_short2_assets(tmp, [2]), [])
+            job = os.path.join(tmp, "job-20261126-test")
+            os.makedirs(job)
+            final = self._write_final_set(tmp)
+            real_gate = fc.gate_check
+            fc.gate_check = lambda *a, **k: True
+            try:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = fc.check_final(final, 1080, 1920, 900, job=job)
+                self.assertEqual(rc, 1)
+                self.assertIn("no star art", err.getvalue())
+            finally:
+                fc.gate_check = real_gate
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_missing_short2_assets_empty_file_counts_as_missing(self):
-        tmp = tempfile.mkdtemp(prefix="short2-assets-empty-")
+    def test_vertical_no_job_dir_fails(self):
+        tmp = tempfile.mkdtemp(prefix="checkfinal-nojob-")
         try:
-            with open(os.path.join(tmp, "scene04-art.png"), "wb"):
-                pass  # zero-byte art is a hole, not an asset
-            with open(os.path.join(tmp, "scene04.mp3"), "wb") as f:
-                f.write(b"mp3")
-            self.assertEqual(fc.missing_short2_assets(tmp, [4]),
-                             [os.path.join(tmp, "scene04-art.png")])
+            final = self._write_final_set(tmp)
+            real_gate = fc.gate_check
+            fc.gate_check = lambda *a, **k: True
+            try:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = fc.check_final(final, 1080, 1920, 900)
+                self.assertEqual(rc, 1)
+                self.assertIn("no job dir", err.getvalue())
+            finally:
+                fc.gate_check = real_gate
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_is_closing_cta(self):
-        self.assertTrue(fc._is_closing_cta(
-            "Follow @spotlightnowofficial for a new star story every day."))
-        self.assertTrue(fc._is_closing_cta(
-            "What is your favourite moment? Tell us in the comments below."))
-        self.assertFalse(fc._is_closing_cta(
-            "He has turned his entire life into a success story."))
-        self.assertFalse(fc._is_closing_cta(""))
-        self.assertFalse(fc._is_closing_cta(None))
-
-    def test_find_music_bed(self):
-        tmp = tempfile.mkdtemp(prefix="short2-bed-")
+    def test_vertical_start_frame_pass_returns_zero(self):
+        tmp = tempfile.mkdtemp(prefix="checkfinal-pass-")
         try:
-            bed = os.path.join(tmp, "tense-newsroom-02.mp3")
-            with open(bed, "wb") as f:
-                f.write(b"mp3")
-            self.assertEqual(fc.find_music_bed(tmp, "tense-newsroom-02.mp3"), bed)
-            self.assertEqual(fc.find_music_bed(tmp, None, bed), bed)
-            self.assertIsNone(fc.find_music_bed(tmp, "no-such-track.mp3"))
+            job = os.path.join(tmp, "job-20261126-test")
+            os.makedirs(job)
+            art = os.path.join(job, "scene00-art.png")
+            with open(art, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n")
+            final = self._write_final_set(tmp)
+            calls = []
+            real_gate, real_check = fc.gate_check, fc.check_short_start_frame
+            fc.gate_check = lambda *a, **k: True
+
+            def fake_check(video, star, job_id=None):
+                calls.append((video, star, job_id))
+                return (True, "start-frame check: aHash distance 1/64 (threshold <= 12)")
+
+            fc.check_short_start_frame = fake_check
+            try:
+                rc = fc.check_final(final, 1080, 1920, 900, job=job)
+            finally:
+                fc.gate_check, fc.check_short_start_frame = real_gate, real_check
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls, [(final, art, job)])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_vertical_start_frame_fail_returns_one(self):
+        tmp = tempfile.mkdtemp(prefix="checkfinal-fail-")
+        try:
+            job = os.path.join(tmp, "job-20261126-test")
+            os.makedirs(job)
+            with open(os.path.join(job, "scene00-art.png"), "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n")
+            final = self._write_final_set(tmp)
+            real_gate, real_check = fc.gate_check, fc.check_short_start_frame
+            fc.gate_check = lambda *a, **k: True
+            fc.check_short_start_frame = lambda *a, **k: (
+                False, "start-frame check: frame 0 is NOT the star photo")
+            try:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = fc.check_final(final, 1080, 1920, 900, job=job)
+                self.assertEqual(rc, 1)
+                self.assertIn("start-frame check failed", err.getvalue())
+            finally:
+                fc.gate_check, fc.check_short_start_frame = real_gate, real_check
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_landscape_ignores_start_frame(self):
+        # The long-form's first frame is the hook, not a cover: no job
+        # dir and no star art still pass.
+        tmp = tempfile.mkdtemp(prefix="checkfinal-land-")
+        try:
+            final = self._write_final_set(tmp)
+            real_gate = fc.gate_check
+            fc.gate_check = lambda *a, **k: True
+            try:
+                rc = fc.check_final(final, 1920, 1080, 900)
+            finally:
+                fc.gate_check = real_gate
+            self.assertEqual(rc, 0)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-class PickSecondShortTitleTests(unittest.TestCase):
-    # Fix #5 rework — the 2nd Short's own title: variant 3 when usable,
-    # else derived from the payoff's opening narration, else the main
-    # title with fallback True. Mirrors ShortRules.PickSecondShortTitle.
+class VerifyFinalStartFrameTests(unittest.TestCase):
+    # Fix: verify_final() FAILS a vertical finish when the star art is
+    # missing (it used to warn and pass), and still fails when the
+    # start-frame check itself fails. Landscape is unaffected.
 
-    def test_variant_3_used(self):
-        title, fallback = fc.pick_second_short_title(
-            "Main Title", ["V1", "V2", "Payoff Title Here"],
-            "The payoff lands here. More follows.")
-        self.assertEqual(title, "Payoff Title Here")
-        self.assertFalse(fallback)
+    def _fake_run_ok(self):
+        def fake_run(cmd, check=True):
+            joined = " ".join(str(c) for c in cmd)
+            if "loudnorm" in joined:
+                return SimpleNamespace(
+                    returncode=0, stdout="",
+                    stderr="[Parsed_loudnorm @ 0x1] x\n{\n"
+                           '"input_i": "-14.0",\n"output_i": "-14.0"\n}\n')
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return fake_run
 
-    def test_variant_3_whitespace_stripped(self):
-        title, fallback = fc.pick_second_short_title(
-            "Main Title", ["V1", "V2", "  Payoff Title Here  "], "")
-        self.assertEqual(title, "Payoff Title Here")
-        self.assertFalse(fallback)
+    def test_vertical_missing_star_art_fails(self):
+        tmp = tempfile.mkdtemp(prefix="verify-noart-")
+        try:
+            job = os.path.join(tmp, "job-20261126-test")
+            os.makedirs(job)
+            real_run, real_gate = fc.run, fc.gate_check
+            fc.run = self._fake_run_ok()
+            fc.gate_check = lambda *a, **k: True
+            try:
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(err):
+                    rc = fc.verify_final("fake-final.mp4", 1080, 1920, 900,
+                                         job=job, orientation="vertical")
+                self.assertEqual(rc, 1)
+                self.assertIn("no star art", err.getvalue())
+            finally:
+                fc.run, fc.gate_check = real_run, real_gate
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_variant_3_equal_to_main_title_falls_through_to_derivation(self):
-        title, fallback = fc.pick_second_short_title(
-            "Main Title", ["V1", "V2", "main title"],
-            "The payoff lands here. More follows.")
-        self.assertEqual(title, "The payoff lands here")
-        self.assertFalse(fallback)
+    def test_vertical_failed_start_frame_check_still_fails(self):
+        tmp = tempfile.mkdtemp(prefix="verify-badframe-")
+        try:
+            job = os.path.join(tmp, "job-20261126-test")
+            os.makedirs(job)
+            with open(os.path.join(job, "scene00-art.png"), "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n")
+            real_run, real_gate, real_check = (
+                fc.run, fc.gate_check, fc.check_short_start_frame)
+            fc.run = self._fake_run_ok()
+            fc.gate_check = lambda *a, **k: True
+            fc.check_short_start_frame = lambda *a, **k: (
+                False, "start-frame check: frame 0 is NOT the star photo")
+            try:
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(err):
+                    rc = fc.verify_final("fake-final.mp4", 1080, 1920, 900,
+                                         job=job, orientation="vertical")
+                self.assertEqual(rc, 1)
+                self.assertIn("start-frame check failed", err.getvalue())
+            finally:
+                (fc.run, fc.gate_check,
+                 fc.check_short_start_frame) = (real_run, real_gate, real_check)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_variant_3_empty_falls_through_to_derivation(self):
-        title, fallback = fc.pick_second_short_title(
-            "Main Title", ["V1", "V2", "   "],
-            "The payoff lands here. More follows.")
-        self.assertEqual(title, "The payoff lands here")
-        self.assertFalse(fallback)
-
-    def test_empty_variants_derive_from_narration(self):
-        title, fallback = fc.pick_second_short_title(
-            "Main Title", [], "The payoff lands here. More follows.")
-        self.assertEqual(title, "The payoff lands here")
-        self.assertFalse(fallback)
-
-    def test_question_mark_kept_exclamation_kept_period_dropped(self):
-        title, _ = fc.pick_second_short_title(
-            "Main Title", [], "Who won the night? The answer surprises.")
-        self.assertEqual(title, "Who won the night?")
-        title, _ = fc.pick_second_short_title(
-            "Main Title", [], "He did it again! Nobody saw it coming.")
-        self.assertEqual(title, "He did it again!")
-
-    def test_long_first_sentence_truncated_to_100_chars(self):
-        narration = " ".join(["word"] * 40) + ". A second sentence follows."
-        title, fallback = fc.pick_second_short_title("Main Title", [], narration)
-        self.assertLessEqual(len(title), 100)
-        self.assertFalse(fallback)
-
-    def test_no_variant_no_narration_falls_back_to_main_title(self):
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            title, fallback = fc.pick_second_short_title("Main Title", [], "")
-        self.assertEqual(title, "Main Title")
-        self.assertTrue(fallback)
-        self.assertIn("WARNING", err.getvalue())
-        self.assertIn("Short2TitleFallback", err.getvalue())
-
-    def test_no_variant_blank_narration_falls_back(self):
-        title, fallback = fc.pick_second_short_title("Main Title", None, "   ")
-        self.assertEqual(title, "Main Title")
-        self.assertTrue(fallback)
+    def test_landscape_missing_star_art_passes(self):
+        tmp = tempfile.mkdtemp(prefix="verify-land-")
+        try:
+            job = os.path.join(tmp, "job-20261126-test")
+            os.makedirs(job)
+            real_run, real_gate = fc.run, fc.gate_check
+            fc.run = self._fake_run_ok()
+            fc.gate_check = lambda *a, **k: True
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = fc.verify_final("fake-final.mp4", 1920, 1080, 900,
+                                         job=job, orientation="landscape")
+                self.assertEqual(rc, 0)
+            finally:
+                fc.run, fc.gate_check = real_run, real_gate
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
-class TestSecondShortCut(unittest.TestCase):
-    # Fix #5 rework — the second Short is a payoff cut ASSEMBLED from the
-    # job's own assets (step 3c): per-scene zoompan segments from the
-    # payoff scenes' portrait art + narration, plus the outro/end card
-    # cut from the Short itself, music bed under the scenes, ASS captions
-    # burned in, loudness-normalized to -14 LUFS. No re-render, no new
-    # images, no new TTS, no landscape final needed — and its own title
-    # (variant 3, else derived), its own thumbnail still, and a +12h
-    # publish hold as fallback. Runs main() in-process with the heavy
-    # steps stubbed, like the L80/L81 tests; VIDEOS_DIR is patched to
-    # the temp dir.
+class TestVerticalFinishMainShort(unittest.TestCase):
+    # One Short only (Rishi 2026-11-29): the vertical finish produces
+    # the main Short (+ story60 cut) and no 2nd Short. These tests run
+    # main() in-process with the heavy steps stubbed, like the L80/L81
+    # tests; VIDEOS_DIR is patched to the temp dir. They pin the main
+    # Short's sidecar title under the fix-#7 pick rule and the
+    # short-first winner rule.
     #
     # Fixture: 79.5s vertical Short, 11 scenes, starts at 0/210/.../2100
-    # frames (7s scenes) + total 2385 — main Short covers scenes 0..10.
-    # Landscape props: 56 scenes x 8s, starts at 234*i frames + total
-    # 13292 (8s scenes minus the 0.2s transition share), outro 6.27s.
-    # Vertical outro 10.878s. Selection: walk back from scene 55,
-    # 6 scenes x 8s + 10.878s outro = 58.878s — window scenes 50..55,
-    # strictly after the main Short's scenes 0..10.
+    # frames (7s scenes) + total 2385.
     STARTS_79S = [0, 210, 420, 630, 840, 1050, 1260, 1470, 1680, 1890, 2100, 2385]
-    LANDSCAPE_STARTS = [234 * i for i in range(56)] + [13292]
 
-    def _write_job(self, tmp, title_variants=None, landscape_props=True,
-                   missing_art=None):
+    def _write_job(self, tmp, title_variants=None, title_pick_applied=False,
+                   short_first=False, description="Test description.",
+                   tags=None, reels_caption="Test reel.",
+                   tiktok_caption="Test tok."):
         job = os.path.join(tmp, "job-20261126-test")
         os.makedirs(os.path.join(job, "chunks-vertical"))
-        with open(os.path.join(job, "script.json"), "w") as f:
-            json.dump({
+        script_json = {
                 "Title": "Test Video", "Profile": "trendlinenow",
-                "Language": "en", "Description": "Test description.",
-                "Tags": ["test"], "ReelsCaption": "Test reel.",
-                "TikTokCaption": "Test tok.",
+                "Language": "en", "Description": description,
+                "Tags": ["test"] if tags is None else tags,
+                "ReelsCaption": reels_caption,
+                "TikTokCaption": tiktok_caption,
                 "TitleVariants": title_variants if title_variants is not None else [],
+                "TitlePickApplied": title_pick_applied,
+                "TitleFormulaType": "stakes" if title_pick_applied else "",
                 "Scenes": [
                     {"Narration": f"Scene {i} opens the next beat. More detail follows here.",
                      "captionText": f"Scene {i}."}
                     for i in range(56)
                 ],
-            }, f)
+            }
+        if short_first:
+            script_json["ShortFirst"] = True
+        with open(os.path.join(job, "script.json"), "w") as f:
+            json.dump(script_json, f)
         with open(os.path.join(job, "remotion-props-1080x1920.json"), "w") as f:
             json.dump({"scenes": [{"durationInSeconds": 7,
                                    "captionText": f"Scene {i}."}
@@ -1087,26 +1689,6 @@ class TestSecondShortCut(unittest.TestCase):
                        "fps": 30, "outroSeconds": 10.878,
                        "backgroundMusicPath": "tense-newsroom-02.mp3",
                        "backgroundMusicVolume": 0.116}, f)
-        if landscape_props:
-            with open(os.path.join(job, "remotion-props-1920x1080.json"), "w") as f:
-                json.dump({"scenes": [{"durationInSeconds": 8,
-                                       "captionText": f"Scene {i}."}
-                                      for i in range(56)],
-                           "fps": 30, "outroSeconds": 6.27,
-                           "backgroundMusicPath": "tense-newsroom-02.mp3",
-                           "backgroundMusicVolume": 0.116}, f)
-        # Music bed (bare filename in the props, lives in the job dir)
-        # and the payoff scenes' portrait art + narration mp3s — the
-        # assets the assembly builds from.
-        with open(os.path.join(job, "tense-newsroom-02.mp3"), "wb") as f:
-            f.write(b"bed")
-        for i in range(50, 56):
-            if missing_art is not None and i == missing_art:
-                continue
-            with open(os.path.join(job, f"scene{i:02d}-art.png"), "wb") as f:
-                f.write(b"png")
-            with open(os.path.join(job, f"scene{i:02d}.mp3"), "wb") as f:
-                f.write(b"mp3")
         return job
 
     def _stub(self, total_frames=2385, starts=None):
@@ -1121,8 +1703,6 @@ class TestSecondShortCut(unittest.TestCase):
             # (11 scenes) get the vertical starts, the landscape props
             # (56 scenes) get the landscape starts.
             def _starts(props):
-                if len((props or {}).get("scenes") or []) == 56:
-                    return ([], list(self.LANDSCAPE_STARTS), 0, 30, 13292)
                 return ([], list(self.STARTS_79S), 0, 30, total_frames)
             fc.scene_starts = _starts
         else:
@@ -1144,16 +1724,10 @@ class TestSecondShortCut(unittest.TestCase):
          fc.verify_final, fc.VIDEOS_DIR) = (
             real_probe_dur, real_probe_fmt, real_verify, real_videos)
 
-    def _fake_run(self, short2_rc=0, short_duration="79.5",
-                  thumb_mode="distinct"):
-        thumb_grabs = {"n": 0}
-
+    def _fake_run(self, short_duration="79.5"):
         def fake_run(cmd, check=True):
             joined = " ".join(str(c) for c in cmd)
             if "ffprobe" in joined:
-                if "-short2.mp4" in joined:
-                    return SimpleNamespace(returncode=0, stdout="54.8",
-                                          stderr="")
                 if "-story60.mp4" in joined:
                     return SimpleNamespace(returncode=0, stdout="59.5",
                                           stderr="")
@@ -1164,36 +1738,11 @@ class TestSecondShortCut(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout="10.0",
                                       stderr="")
             elif "ffmpeg" in joined:
-                if "-frames:v" in joined:
-                    # Thumbnail frame grabs: the main Short's first
-                    # frame vs the short2 frame. Distinct bytes, so the
-                    # md5 check passes — unless thumb_mode asks for an
-                    # identical first grab (retry test).
-                    if "mainframe" in joined:
-                        content = b"MAINFRAME"
-                    else:
-                        if thumb_mode == "identical_first" and thumb_grabs["n"] == 0:
-                            content = b"MAINFRAME"
-                        else:
-                            content = b"SHORT2FRAME"
-                        thumb_grabs["n"] += 1
-                    with open(cmd[-1], "wb") as f:
-                        f.write(content)
-                elif joined.endswith("-short2.mp4"):
-                    # The final-encode step of the assembly — the only
-                    # ffmpeg call whose output is the cut itself. (It
-                    # also contains "loudnorm" in its filter graph, so
-                    # this check must come before the loudnorm branch.)
-                    if short2_rc != 0:
-                        return SimpleNamespace(returncode=short2_rc,
-                                              stdout="", stderr="ffmpeg boom")
-                    open(cmd[-1], "wb").close()
-                elif "loudnorm" in joined:
+                if "loudnorm" in joined:
                     open(cmd[-1], "wb").close()
                 elif cmd[-1].endswith(".mp4"):
-                    # Every other ffmpeg step (story60 cut, per-scene
-                    # segments, concats, outro cut) writes its output
-                    # as the last argument.
+                    # Every other ffmpeg step (story60 cut) writes its
+                    # output as the last argument.
                     open(cmd[-1], "wb").close()
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         return fake_run
@@ -1216,192 +1765,198 @@ class TestSecondShortCut(unittest.TestCase):
             self._unstub(saved)
         return rc, out.getvalue(), err.getvalue()
 
-    def _short2_sidecar(self, tmp):
+    def _short_sidecar(self, tmp):
         with open(os.path.join(tmp, "trendlinenow",
-                               "test-video-en-short2.json")) as f:
+                               "test-video-en-short.json")) as f:
             return json.load(f)
 
-    def test_vertical_over_60s_assembles_payoff_short2_from_job_assets(self):
-        tmp = tempfile.mkdtemp(prefix="finish-short2-")
-        try:
-            job = self._write_job(tmp)
-            rc, log, stderr = self._run_main(job, self._fake_run())
-            self.assertEqual(rc, 0)
-            slug = "test-video"
-            short2 = os.path.join(tmp, "trendlinenow", slug + "-en-short2.mp4")
-            self.assertTrue(os.path.exists(short2),
-                            f"short2 file missing; log:\n{log}\nstderr:\n{stderr}")
-            self.assertIn("second Short", log)
-            self.assertIn("payoff scenes 50..55", log)
-            self.assertIn("assembled from job assets", log)
-            self.assertIn("PublishAfterUtc", log)
-            self.assertIn("fallback hold", log)
-            self.assertIn("sibling-anchored", log)
-            # No trace of the old landscape-cut implementation.
-            self.assertNotIn("verticalized", log)
-            self.assertNotIn("from landscape final", log)
-            self.assertNotIn("second Short assembly failed", stderr)
-            # Own thumbnail still next to the cut.
-            self.assertTrue(os.path.exists(
-                os.path.join(tmp, "trendlinenow",
-                             slug + "-en-short2.thumb.jpg")))
-            # Own sidecar: own title (derived — no variants), 12h fallback hold,
-            # no fallback flag; description/targets still the main Short's.
-            with open(os.path.join(tmp, "trendlinenow",
-                                   slug + "-en-short.json")) as f:
-                main_sidecar = json.load(f)
-            short2_sidecar_path = os.path.join(
-                tmp, "trendlinenow", slug + "-en-short2.json")
-            self.assertTrue(os.path.exists(short2_sidecar_path))
-            short2_sidecar = self._short2_sidecar(tmp)
-            self.assertEqual(short2_sidecar["Title"],
-                             "Scene 50 opens the next beat")
-            self.assertNotEqual(short2_sidecar["Title"],
-                                main_sidecar["Title"])
-            self.assertNotIn("Short2TitleFallback", short2_sidecar)
-            self.assertEqual(short2_sidecar["Description"],
-                             main_sidecar["Description"])
-            self.assertEqual(short2_sidecar["Aspect"], "vertical")
-            self.assertFalse(short2_sidecar["Approved"])
-            self.assertAlmostEqual(short2_sidecar["DurationSeconds"], 54.8)
-            # 12h publish hold as fallback (Rishi 2026-11-27 correction:
-            # 12h, not 24h; governing hold is sibling-anchored in the
-            # uploader) — the test still asserts the fallback value.
-            hold = datetime.fromisoformat(short2_sidecar["PublishAfterUtc"])
-            delta_h = (hold - datetime.now(timezone.utc)).total_seconds() / 3600
-            self.assertAlmostEqual(delta_h, 12.0, delta=0.1)
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-
-    def test_variant_3_used_for_short2_title(self):
-        tmp = tempfile.mkdtemp(prefix="finish-short2-variant-")
+    def test_title_pick_applied_short_takes_variant_2(self):
+        # Fix #7 (Rishi 2026-11-28): with the pick applied, the main
+        # Short's sidecar takes variant 2 (trimmed to <=60) with the
+        # formula assignment recorded. One Short only (Rishi
+        # 2026-11-29): there is no variant-3 slot any more.
+        tmp = tempfile.mkdtemp(prefix="finish-title-pick-")
         try:
             job = self._write_job(
-                tmp, title_variants=["First variant", "Second variant",
-                                     "Payoff Title Here"])
+                tmp,
+                title_variants=["Winner Title Goes On The Long Form Video",
+                                "Second Variant Title For The Short Cut Here"],
+                title_pick_applied=True)
             rc, log, stderr = self._run_main(job, self._fake_run())
             self.assertEqual(rc, 0)
-            short2_sidecar = self._short2_sidecar(tmp)
-            self.assertEqual(short2_sidecar["Title"], "Payoff Title Here")
-            self.assertNotIn("Short2TitleFallback", short2_sidecar)
-            self.assertIn("title variant 3", log)
-            hold = datetime.fromisoformat(short2_sidecar["PublishAfterUtc"])
-            delta_h = (hold - datetime.now(timezone.utc)).total_seconds() / 3600
-            self.assertAlmostEqual(delta_h, 12.0, delta=0.1)
+            short_sidecar = self._short_sidecar(tmp)
+            self.assertEqual(short_sidecar["Title"],
+                             "Second Variant Title For The Short Cut Here")
+            self.assertEqual(short_sidecar["TitleFormulaType"], "stakes")
+            self.assertEqual(short_sidecar["LongFormTitleVariantIndex"], 0)
+            self.assertEqual(short_sidecar["ShortTitleVariantIndex"], 1)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_missing_landscape_props_skips_short2(self):
-        tmp = tempfile.mkdtemp(prefix="finish-short2-noland-")
+    def test_title_pick_not_applied_short_keeps_plain_title(self):
+        # Jobs prepped before fix #7: the Short keeps the plain script
+        # title and carries no formula assignment.
+        tmp = tempfile.mkdtemp(prefix="finish-title-legacy-")
         try:
-            job = self._write_job(tmp, landscape_props=False)
+            job = self._write_job(
+                tmp,
+                title_variants=["First variant", "Second variant",
+                                "Payoff Title Here"])
             rc, log, stderr = self._run_main(job, self._fake_run())
             self.assertEqual(rc, 0)
-            self.assertIn("job-20261126-test", stderr)
-            self.assertIn("landscape props not found", stderr)
-            self.assertFalse(os.path.exists(
-                os.path.join(tmp, "trendlinenow",
-                             "test-video-en-short2.mp4")))
-            self.assertFalse(os.path.exists(
-                os.path.join(tmp, "trendlinenow",
-                             "test-video-en-short2.json")))
-            # The main Short itself is unaffected.
-            self.assertTrue(os.path.exists(
-                os.path.join(tmp, "trendlinenow",
-                             "test-video-en-short.mp4")))
+            short_sidecar = self._short_sidecar(tmp)
+            self.assertEqual(short_sidecar["Title"], "Test Video")
+            self.assertIsNone(short_sidecar.get("TitleFormulaType"))
+            self.assertIsNone(short_sidecar.get("ShortTitleVariantIndex"))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_missing_scene_asset_skips_short2(self):
-        # One payoff scene's art is missing: no cut with a hole in it —
-        # the whole 2nd Short is skipped with a logged reason, rc 0.
-        tmp = tempfile.mkdtemp(prefix="finish-short2-noasset-")
+    def test_short_first_short_takes_winner_and_no_second_short(self):
+        # Playbook #3 (Rishi 2026-11-28): the Short takes the winner
+        # (variant 0) and the sidecar records ShortFirst with no
+        # long-form index. One Short only (Rishi 2026-11-29): no 2nd
+        # Short is ever cut, so no -short2 file exists.
+        tmp = tempfile.mkdtemp(prefix="finish-short-first-")
         try:
-            job = self._write_job(tmp, missing_art=52)
+            job = self._write_job(
+                tmp,
+                title_variants=["Winner Title Goes On The Breaking Short",
+                                "Second Variant Title For The Short Cut Here"],
+                title_pick_applied=True, short_first=True)
             rc, log, stderr = self._run_main(job, self._fake_run())
             self.assertEqual(rc, 0)
-            self.assertIn("job-20261126-test", stderr)
-            self.assertIn("scene assets missing", stderr)
-            self.assertIn("scene52-art.png", stderr)
-            self.assertFalse(os.path.exists(
-                os.path.join(tmp, "trendlinenow",
-                             "test-video-en-short2.mp4")))
-            self.assertFalse(os.path.exists(
-                os.path.join(tmp, "trendlinenow",
-                             "test-video-en-short2.json")))
-            self.assertTrue(os.path.exists(
-                os.path.join(tmp, "trendlinenow",
-                             "test-video-en-short.mp4")))
+            short_sidecar = self._short_sidecar(tmp)
+            self.assertEqual(short_sidecar["Title"],
+                             "Winner Title Goes On The Breaking Short")
+            self.assertTrue(short_sidecar.get("ShortFirst"))
+            self.assertIsNone(short_sidecar.get("LongFormTitleVariantIndex"))
+            self.assertEqual(short_sidecar["ShortTitleVariantIndex"], 0)
+            self.assertFalse(os.path.exists(os.path.join(
+                tmp, "trendlinenow", "test-video-en-short2.json")))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_thumbnail_retry_when_first_frame_identical(self):
-        tmp = tempfile.mkdtemp(prefix="finish-short2-thumb-")
+    def test_short_sidecar_carries_base_tags_first(self):
+        # Fix 1: the Short sidecar's Tags always start with the brand
+        # BaseTags, even when script["Tags"] lacks them entirely.
+        tmp = tempfile.mkdtemp(prefix="finish-base-tags-")
+        try:
+            job = self._write_job(tmp, tags=["gta6", "news"])
+            rc, log, stderr = self._run_main(job, self._fake_run())
+            self.assertEqual(rc, 0)
+            short_sidecar = self._short_sidecar(tmp)
+            self.assertEqual(
+                short_sidecar["Tags"],
+                ["spotlight now", "bollywood", "hollywood", "celebrity news",
+                 "gta6", "news", "shorts"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_short_sidecar_base_tags_not_duplicated(self):
+        # A script whose Tags already carry a brand tag (any case) does
+        # not get it twice.
+        tmp = tempfile.mkdtemp(prefix="finish-base-tags-dedupe-")
+        try:
+            job = self._write_job(tmp, tags=["Spotlight Now", "News"])
+            rc, log, stderr = self._run_main(job, self._fake_run())
+            self.assertEqual(rc, 0)
+            short_sidecar = self._short_sidecar(tmp)
+            self.assertEqual(
+                short_sidecar["Tags"],
+                ["spotlight now", "bollywood", "hollywood", "celebrity news",
+                 "news", "shorts"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_short_sidecar_has_threads_override(self):
+        # Fix 3: the Short sidecar carries a "threads" caption
+        # override — the TikTok caption rebuilt with the first 4
+        # canonical hashtags, capped at 500 chars.
+        tmp = tempfile.mkdtemp(prefix="finish-threads-")
+        try:
+            description = ("Test description.\n"
+                           "#SpotlightNow #SelenaGomez #news #cases #court\n"
+                           "More text.")
+            job = self._write_job(
+                tmp, description=description,
+                tiktok_caption="Selena's case was dropped today.")
+            rc, log, stderr = self._run_main(job, self._fake_run())
+            self.assertEqual(rc, 0)
+            short_sidecar = self._short_sidecar(tmp)
+            canonical = ["#SpotlightNow", "#SelenaGomez", "#news", "#cases"]
+            expected = fc.with_canonical_hashtags(
+                "Selena's case was dropped today.", canonical,
+                max_hashtags=4, max_length=500)
+            self.assertEqual(
+                short_sidecar["CaptionOverrides"]["threads"], expected)
+            self.assertLessEqual(
+                len(short_sidecar["CaptionOverrides"]["threads"]), 500)
+            self.assertEqual(
+                fc.extract_hashtags(short_sidecar["CaptionOverrides"]["threads"]),
+                canonical)
+            # The other overrides are untouched.
+            self.assertIn("instagram", short_sidecar["CaptionOverrides"])
+            self.assertIn("tiktok", short_sidecar["CaptionOverrides"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_threads_override_falls_back_to_reels_caption(self):
+        # Fix 3: when the TikTok caption is missing/empty, the Threads
+        # override is built from the Reels caption instead.
+        tmp = tempfile.mkdtemp(prefix="finish-threads-fallback-")
+        try:
+            description = ("Test description.\n#SpotlightNow #news\nMore text.")
+            job = self._write_job(
+                tmp, description=description,
+                reels_caption="Reels caption here.", tiktok_caption="")
+            rc, log, stderr = self._run_main(job, self._fake_run())
+            self.assertEqual(rc, 0)
+            short_sidecar = self._short_sidecar(tmp)
+            self.assertEqual(
+                short_sidecar["CaptionOverrides"]["threads"],
+                "Reels caption here. #SpotlightNow #news")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_short_sidecar_records_designed_thumbnail_path(self):
+        # Fix 6: the vertical sidecar's ThumbnailPath points at the
+        # designed "<slug>-en-short.thumb.jpg" the finish builds. The
+        # builder itself is stubbed here (its PIL behaviour is covered
+        # by ThumbnailHelperTests); this pins the wiring.
+        tmp = tempfile.mkdtemp(prefix="finish-thumb-path-")
         try:
             job = self._write_job(tmp)
-            rc, log, stderr = self._run_main(
-                job, self._fake_run(thumb_mode="identical_first"))
+            fake_thumb = os.path.join(
+                tmp, "trendlinenow", "test-video-en-short.thumb.jpg")
+            real_builder = fc.build_vertical_thumbnail
+            fc.build_vertical_thumbnail = lambda *a, **k: fake_thumb
+            try:
+                rc, log, stderr = self._run_main(job, self._fake_run())
+            finally:
+                fc.build_vertical_thumbnail = real_builder
             self.assertEqual(rc, 0)
-            self.assertIn("retrying at 3s", log)
-            self.assertTrue(os.path.exists(
-                os.path.join(tmp, "trendlinenow",
-                             "test-video-en-short2.thumb.jpg")))
+            short_sidecar = self._short_sidecar(tmp)
+            self.assertEqual(short_sidecar["ThumbnailPath"], fake_thumb)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_vertical_60s_or_less_skips_short2(self):
-        tmp = tempfile.mkdtemp(prefix="finish-short2-short-")
-        try:
-            job = os.path.join(tmp, "job-20261126-test")
-            os.makedirs(os.path.join(job, "chunks-vertical"))
-            with open(os.path.join(job, "script.json"), "w") as f:
-                json.dump({
-                    "Title": "Test Video", "Profile": "trendlinenow",
-                    "Language": "en", "Description": "Test description.",
-                    "Tags": ["test"], "ReelsCaption": "Test reel.",
-                    "TikTokCaption": "Test tok.",
-                    "Scenes": [
-                        {"Narration": f"Scene {i}.", "captionText": f"Scene {i}."}
-                        for i in range(2)
-                    ],
-                }, f)
-            with open(os.path.join(job, "remotion-props-1080x1920.json"), "w") as f:
-                json.dump({"scenes": [{"durationInSeconds": 22.5,
-                                       "captionText": f"Scene {i}."}
-                                      for i in range(2)],
-                           "fps": 30}, f)
-            rc, log, stderr = self._run_main(
-                job, self._fake_run(),
-                total_frames=1350, starts=[0, 675, 1350])
-            self.assertEqual(rc, 0)
-            self.assertIn("no second Short: main Short already fits in 60s",
-                          log)
-            self.assertFalse(os.path.exists(
-                os.path.join(tmp, "trendlinenow",
-                             "test-video-en-short2.mp4")))
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-
-    def test_short2_ffmpeg_failure_warns_and_keeps_short(self):
-        tmp = tempfile.mkdtemp(prefix="finish-short2-fail-")
+    def test_short_sidecar_no_thumbnail_path_when_star_art_missing(self):
+        # Fix 6: with no star art the designed thumb is skipped with a
+        # loud warning, ThumbnailPath stays null (omitted), and the
+        # finish still succeeds — a missing thumbnail never blocks a video.
+        tmp = tempfile.mkdtemp(prefix="finish-thumb-missing-")
         try:
             job = self._write_job(tmp)
-            rc, log, stderr = self._run_main(job, self._fake_run(short2_rc=1))
+            self.assertFalse(os.path.exists(os.path.join(job, "scene00-art.png")))
+            rc, log, stderr = self._run_main(job, self._fake_run())
             self.assertEqual(rc, 0)
-            self.assertIn("job-20261126-test", stderr)
-            self.assertIn("second Short assembly failed", stderr)
-            self.assertIn("exit 1", stderr)
-            self.assertNotIn("second Short assembly failed", log)
-            # The main Short itself is unaffected.
-            self.assertTrue(os.path.exists(
-                os.path.join(tmp, "trendlinenow",
-                             "test-video-en-short.mp4")))
-            self.assertFalse(os.path.exists(
-                os.path.join(tmp, "trendlinenow",
-                             "test-video-en-short2.mp4")))
+            short_sidecar = self._short_sidecar(tmp)
+            self.assertNotIn("ThumbnailPath", short_sidecar)
+            self.assertFalse(os.path.exists(os.path.join(
+                tmp, "trendlinenow", "test-video-en-short.thumb.jpg")))
+            self.assertIn("designed vertical thumbnail skipped", stderr)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

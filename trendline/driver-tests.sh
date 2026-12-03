@@ -356,5 +356,34 @@ JSON
 
 test_assemble_death_log_includes_exit_code_and_tail
 
+# ------------------------------------------------------------------
+# Short-first (playbook #3) — a breaking-news Short is not a long-form
+# and must not consume the daily video cap: the driver recognises a
+# job carrying the `short-first` marker file.
+# ------------------------------------------------------------------
+test_short_first_job_marker() {
+    local tmp helpers
+    tmp=$(mktemp -d)
+    helpers="$tmp/helpers.sh"
+    : > "$helpers"
+    extract_fn job_dir "$HERE/driver.sh" "$helpers" || { fail "ShortFirstJob_Marker" "extract job_dir failed"; rm -rf "$tmp"; return; }
+    extract_fn is_short_first_job "$HERE/driver.sh" "$helpers" || { fail "ShortFirstJob_Marker" "extract is_short_first_job failed"; rm -rf "$tmp"; return; }
+    REPO="$tmp"
+    mkdir -p "$tmp/work/trendlinenow/job-20261128-000001"
+    # shellcheck disable=SC1090
+    . "$helpers"
+    if is_short_first_job "job-20261128-000001"; then
+        fail "ShortFirstJob_Marker" "job without marker reported as short-first"; rm -rf "$tmp"; return
+    fi
+    touch "$tmp/work/trendlinenow/job-20261128-000001/short-first"
+    if ! is_short_first_job "job-20261128-000001"; then
+        fail "ShortFirstJob_Marker" "job with marker not reported as short-first"; rm -rf "$tmp"; return
+    fi
+    ok "ShortFirstJob_Marker"
+    rm -rf "$tmp"
+}
+
+test_short_first_job_marker
+
 echo "driver-tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

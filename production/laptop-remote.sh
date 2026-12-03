@@ -51,8 +51,15 @@ case "$CMD" in
   status)
     total=0; done_n=0
     if [ -f "$RANGES_FILE" ] && [ -n "$PY" ]; then
-      total=$("$PY" -c "import json; d=json.load(open('$RANGES_FILE')); print(len(d['ranges']))" 2>/dev/null || echo 0)
-      total_frames=$("$PY" -c "import json; print(json.load(open('$RANGES_FILE'))['total_frames'])" 2>/dev/null || echo 0)
+      # The path reaches python as argv, not embedded in the -c string:
+      # MSYS2 converts argv paths (/C/... -> C:\...) for Windows python,
+      # but a path embedded in the -c code is passed through literally
+      # and CPython cannot open '/C/...' — the embedded form always
+      # failed, so total was always 0 and all_done never fired (found
+      # 2026-11-28 on the Short-first dry run). Same fix as the
+      # ranges.json write in render-chunks.sh.
+      total=$("$PY" -c "import json,sys; d=json.load(open(sys.argv[1])); print(len(d['ranges']))" "$RANGES_FILE" 2>/dev/null || echo 0)
+      total_frames=$("$PY" -c "import json,sys; print(json.load(open(sys.argv[1]))['total_frames'])" "$RANGES_FILE" 2>/dev/null || echo 0)
     else
       total=0; total_frames=0
     fi

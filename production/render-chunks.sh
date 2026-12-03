@@ -198,13 +198,22 @@ if [ -n "$STORED_HASH" ] || [ -n "$STORED_BOUNDARY_HASH" ]; then
 fi
 echo "$PROPS_HASH" > "$CHUNKS/props.sha256"
 echo "$PROPS_BOUNDARY_HASH" > "$CHUNKS/props-boundary.sha256"
+# ranges.json is what laptop-remote.sh status reads to know how many
+# chunks a render should produce (total) — without it the VM-side step
+# can never see all_done and re-triggers forever (found 2026-11-28 on
+# the Short-first dry run: every render wrote chunks fine but the
+# status always reported total=0). The path MUST reach python as argv,
+# not embedded in the -c string: MSYS2 converts argv paths (/C/... ->
+# C:\...) for Windows python, but a path embedded in the -c code is
+# passed through literally and CPython cannot open '/C/...'
+# (FileNotFoundError, silent — this script has set -u only, no set -e).
 echo "$RANGES" | "$PY" -c "
 import json, sys
 lines = sys.stdin.read().strip().splitlines()
 total = int([l.split()[1] for l in lines if l.startswith('TOTAL')][0])
 ranges = [[p[0], int(p[1]), int(p[2])] for p in (l.split() for l in lines if not l.startswith('TOTAL'))]
-json.dump({'total_frames': total, 'ranges': ranges}, open('$CHUNKS/ranges.json', 'w'), indent=2)
-"
+json.dump({'total_frames': total, 'ranges': ranges}, open(sys.argv[1], 'w'), indent=2)
+" "$CHUNKS/ranges.json" || echo "WARNING: could not write $CHUNKS/ranges.json — the VM-side step will never see all_done for this render" >&2
 
 FPS=$("$PY" -c "import json,sys; print(json.load(open(sys.argv[1])).get('fps', 30))" "$PROPS" 2>/dev/null || echo 30)
 echo "$(date -Is) chunk render start: $ORIENTATION total_frames=$TOTAL fps=$FPS" >> "$LOG"
