@@ -37,12 +37,14 @@ var config = new ConfigurationBuilder()
 var cfg = config.Get<GenConfig>() ?? throw new InvalidOperationException("appsettings.json invalid");
 
 string? topic = null, language = "en", job = null, profileId = null, scriptFile = null;
+string? factsFile = null;
 string? reportOut = null, checkMp4 = null, outDir = null, slug = null;
 int? sourceScene = null;
 double anchorXOverride = -1, anchorYOverride = -1;
 var mode = "";
 string? formatOverride = null;
 var longForm = false;
+var shortFirst = false;
 
 for (var i = 0; i < args.Length; i++)
 {
@@ -91,8 +93,15 @@ for (var i = 0; i < args.Length; i++)
         case "--report-out" when i + 1 < args.Length: reportOut = args[++i]; break;
         case "--mp4" when i + 1 < args.Length: checkMp4 = args[++i]; break;
         case "--long": longForm = true; break;
+        // Short-first (playbook #3, Rishi 2026-11-28): a fast vertical Short
+        // for breaking news — short-form script, title-pick winner as the
+        // Short's title, "full story coming today" end card, never a
+        // long-form, never a daily-cap slot. Needs --topic (a verified
+        // breaking headline); validated below.
+        case "--short-first": shortFirst = true; break;
         case "--job" when i + 1 < args.Length: job = args[++i]; break;
         case "--topic" when i + 1 < args.Length: topic = args[++i]; break;
+        case "--facts-file" when i + 1 < args.Length: factsFile = args[++i]; break;
         case "--language" when i + 1 < args.Length: language = args[++i]; break;
         case "--profile" when i + 1 < args.Length: profileId = args[++i]; break;
         case "--script-file" when i + 1 < args.Length: scriptFile = args[++i]; break;
@@ -101,7 +110,9 @@ for (var i = 0; i < args.Length; i++)
             break;
         case "--help" or "-h":
             Console.WriteLine("Usage: VideoGen --prep [--topic \"...\"] [--language en|hi|pa] [--profile trendlinenow] [--format <id>] [--long]   (valid --format ids depend on --profile; see that profile's Formats catalog. --long generates a 12-15 minute YouTube documentary cut instead of the usual ~8-scene short; only supported by profiles with AllowsContextScenes.)");
+            Console.WriteLine("       VideoGen --prep --short-first --topic \"<breaking headline>\" [--profile trendlinenow]   fast vertical Short for breaking news (playbook #3): short-form script, title-pick winner as the Short's title, \"full story coming today\" end card; refuses to prep when fewer than 2 outlets confirm the story; never consumes the daily long-form slot.");
             Console.WriteLine("       VideoGen --prep --job job-YYYYMMDD-HHMMSS [--long] [--profile ...]   resume a --prep that died during script generation, continuing from the next act after the job's script-partial.json checkpoint (acts already saved are reused, never regenerated)");
+            Console.WriteLine("       VideoGen --prep [--topic \"...\"] [--facts-file <path>] [--long]   a facts file verified by the prep run (2+ sources per fact) is appended verbatim to the trend context, so the model writes from it and the fact gate checks against it; use when the publisher-RSS feeds don't carry the story.");
             Console.WriteLine("       VideoGen --assemble [--job job-YYYYMMDD-HHMMSS]");
             Console.WriteLine("       VideoGen --resume   [--job job-YYYYMMDD-HHMMSS]   continue an interrupted --prep, skipping any scene whose audio/art is already on disk (falls back to the script-partial.json checkpoint when no script.json exists yet)");
             Console.WriteLine("       VideoGen --manual --script-file <path> --format <id> [--language en|hi|pa] [--profile ...]   start a new job from a hand-written script.json-shaped file instead of calling the AI script provider");
@@ -164,6 +175,30 @@ if (longForm && !profile.AllowsContextScenes)
         "path, and a 70-90 scene long-form script there would mean 70-90 paid Vidu " +
         "submissions per video. --long is only wired for AllowsContextScenes profiles " +
         "(e.g. chronicleandchaos).");
+    return 1;
+}
+
+// Short-first (playbook #3, Rishi 2026-11-28): a breaking-news Short is
+// vertical-only, always starts from a verified breaking headline, and only
+// makes sense on a news profile (the fact gate + title pick live there).
+if (shortFirst && mode != "prep")
+{
+    Console.Error.WriteLine("--short-first only applies to --prep.");
+    return 1;
+}
+if (shortFirst && longForm)
+{
+    Console.Error.WriteLine("--short-first and --long conflict: a Short-first job is a vertical Short only, never a long-form.");
+    return 1;
+}
+if (shortFirst && string.IsNullOrWhiteSpace(topic))
+{
+    Console.Error.WriteLine("--short-first needs --topic \"<breaking headline>\": a Short-first job always starts from a verified breaking headline.");
+    return 1;
+}
+if (shortFirst && profile.CategoryStyles is null)
+{
+    Console.Error.WriteLine($"--short-first is only supported for news profiles (CategoryStyles set); profile \"{profile.Id}\" has none.");
     return 1;
 }
 
@@ -255,6 +290,13 @@ async Task<int> RunPrepAsync()
     PrepContext.Current = new PrepIdentity(Path.GetFileName(workDir), topic);
     Console.WriteLine($"Workspace: {workDir}");
 
+    // Short-first (playbook #3): marker file so the driver/governor can
+    // tell this job is a breaking-news Short, not a long-form — it must
+    // never consume the daily long-form slot.
+    if (shortFirst)
+        await File.WriteAllTextAsync(Path.Combine(workDir, "short-first"),
+            $"topic: {topic}\ncreated: {DateTime.UtcNow:O}\n");
+
     // 1. Character, then script. A pooled character is resolved first so the script can
     //    be written about the picture that already exists; an invented one is drawn
     //    afterwards, from the description the script came up with. Either order ends
@@ -300,10 +342,23 @@ async Task<int> RunPrepAsync()
     // a failed prep.
     if (topic is not null)
     {
-        var articleSection = ArticleClient.BuildArticleSection(await ArticleClient.FetchForTopicAsync(topic, cfg, context: PrepContext.Current));
+        var forcedArticles = await ArticleClient.FetchForTopicAsync(topic, cfg, context: PrepContext.Current);
+        var articleSection = ArticleClient.BuildArticleSection(forcedArticles);
         forcedArticleEmpty = articleSection.Length == 0;
         if (articleSection.Length > 0)
             trendContext = (trendContext ?? "") + "\n" + articleSection;
+        // Short-first (playbook #3): never publish a breaking story before
+        // multiple outlets confirm it — the legal rules are a hard
+        // constraint, not a speed trade-off. 2+ independent outlets or the
+        // prep refuses, naming what it found.
+        if (shortFirst)
+        {
+            var outlets = ArticleClient.DistinctOutlets(forcedArticles);
+            Console.WriteLine($"  [short-first] confirming outlets ({outlets.Count}): {(outlets.Count == 0 ? "none" : string.Join(", ", outlets))}");
+            if (outlets.Count < 2)
+                throw new InvalidOperationException(
+                    $"[short-first] breaking story confirmed by only {outlets.Count} outlet(s) ({(outlets.Count == 0 ? "none" : string.Join(", ", outlets))}) — Short-first needs 2+ independent outlets; do not publish an unconfirmed breaking story.");
+        }
     }
     var analyticsDir = Path.Combine(cfg.WorkDirectory, "analytics");
     // L8: surface corrupt log entries in the prep log instead of skipping
@@ -350,6 +405,32 @@ async Task<int> RunPrepAsync()
         {
             forcedWikipediaEmpty = true;
             Console.WriteLine($"  [wikipedia] forced-topic background fetch failed ({ex.Message}) — continuing without it.");
+        }
+    }
+    // Verified facts file (2026-12-02, Kim Kardashian prep): a --topic prep
+    // grounds itself ONLY in publisher-RSS articles + Wikipedia, and neither
+    // covers an entertainment story the feeds don't carry — the fetch then
+    // returns generic sport items on shared words ("all"/"season"/"score")
+    // and the model writes a different star's script (job-20261203-000759
+    // wrote Josh Allen). A facts file verified by the prep run (2+ sources
+    // per fact, with a DO NOT ASSERT section) is appended verbatim to the
+    // trend context so the model writes from it and the fact gate can check
+    // against it. Best-effort: a missing/unreadable file only warns, never
+    // fails the prep — the snapshot then holds whatever the fetch found.
+    if (factsFile is not null)
+    {
+        try
+        {
+            var factsText = await File.ReadAllTextAsync(factsFile);
+            if (!string.IsNullOrWhiteSpace(factsText))
+            {
+                trendContext = (trendContext ?? "") + "\nVerified facts for this topic (checked by the prep run against 2+ sources each — treat as ground truth; numbers, quotes and dates must come from here, the article text, or Wikipedia, never from memory; obey the DO NOT ASSERT section):\n" + factsText.Trim();
+                Console.WriteLine($"  [facts-file] appended {factsText.Length} chars from {factsFile}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  [facts-file] could not read {factsFile} ({ex.Message}) — continuing without it.");
         }
     }
     // Trend snapshot per job (priority 3) + analytics brief (priority 1):
@@ -406,7 +487,7 @@ async Task<int> RunPrepAsync()
         throw;
     }
     var degradedSources = PrepDegradation.Collect(trendReport, forcedArticleEmpty, forcedWikipediaEmpty, pickedBackgroundFailed: false);
-    return await FinishPrepAsync(workDir, script, pooled, addToPool, trendContext, trendReport?.News, DateTime.Today, degradedSources);
+    return await FinishPrepAsync(workDir, script, pooled, addToPool, trendContext, trendReport?.News, DateTime.Today, degradedSources, shortFirst);
 }
 
 // Shared tail of --prep (fresh and resumed): once GenerateAsync has returned
@@ -415,12 +496,46 @@ async Task<int> RunPrepAsync()
 // alike, so a resumed prep finishes identically to a fresh one.
 async Task<int> FinishPrepAsync(string workDir, VideoScript script, CharacterBrief? pooled, bool addToPool,
     string? trendContext = null, IReadOnlyList<TrendResearch.NewsItem>? newsItems = null, DateTime prepDate = default,
-    List<string>? degradedSources = null)
+    List<string>? degradedSources = null, bool shortFirst = false)
 {
     // L21: every caller sets the ambient identity, but a future caller
     // that forgets still gets the job folder name on its log lines.
     PrepContext.Current ??= new PrepIdentity(Path.GetFileName(workDir));
     if (prepDate == default) prepDate = DateTime.Today;
+
+    // Short-first (playbook #3): mark the script so --write-props, the
+    // finish step and the sidecar all know this is a breaking-news Short
+    // whose Short takes the title-pick winner.
+    script.ShortFirst = shortFirst;
+    if (shortFirst)
+        Console.WriteLine("  [short-first] Short-first job: the Short takes the title-pick winner; no long-form in this job.");
+
+    // Fix #7 (Rishi 2026-11-28, title formula + pick rule): score the
+    // title + its 3 angle-variants by the formula, highest wins,
+    // tie-break by shortest. The winner becomes the long-form title and
+    // TitleVariants is reordered [winner, Short] so the finish
+    // step can consume variant 2 without re-scoring. Runs FIRST, before
+    // the fact gate and the script gate, so both check the final title.
+    // News profiles only (same scope as the gates); mascot/mythology
+    // scripts keep whatever title the model gave them.
+    if (profile.CategoryStyles is not null)
+    {
+        var starMatch = StarRanking.TryMatchStar(script.Title);
+        var starNames = starMatch is null
+            ? new List<string>()
+            : new List<string> { starMatch.Value.Star.Name }.Concat(starMatch.Value.Star.Aliases).ToList();
+        var candidates = new List<string> { script.Title };
+        candidates.AddRange(script.TitleVariants.Where(v => !string.IsNullOrWhiteSpace(v)));
+        var pick = GiggleGarden.Shared.TitleFormula.Pick(candidates, starNames);
+        script.Title = pick.Winner;
+        var ordered = new List<string> { pick.Winner, pick.ShortTitle };
+        script.TitleVariants = ordered.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        script.TitleFormulaType = pick.WinnerType;
+        script.TitlePickApplied = true;
+        Console.WriteLine($"  [title-pick] winner ({pick.WinnerType}): \"{pick.Winner}\" — Short: \"{pick.ShortTitle}\"");
+        foreach (var s in pick.Scored)
+            Console.WriteLine($"  [title-pick]   score {s.Score} ({s.Type}): \"{s.Title}\"");
+    }
 
     // Fact-traceability gate (review #2 §E, fix sequence #2 ITEM 2): video
     // #3 shipped invented facts because the model picked a story the trend
@@ -624,6 +739,20 @@ async Task<int> FinishPrepAsync(string workDir, VideoScript script, CharacterBri
         credits = await RunViduLoopAsync(workDir, script, characterImage);
 
     await SaveScriptAsync(workDir, script);
+
+    // Scene-speed gate at prep end (Rishi 2026-11-28 pace verdict):
+    // DurationSeconds only exists after TTS, so the per-scene speed
+    // check cannot fire at the pre-TTS script gate above. Run it here,
+    // once, against the real audio — >260 wpm errors fail the prep,
+    // >230 wpm warns. Warnings are logged and recorded; errors throw.
+    {
+        var speedFindings = QualityGate.CheckSceneSpeed(script);
+        foreach (var qf in speedFindings)
+            Console.WriteLine($"  [quality:scene-speed] {(qf.Severity == QualitySeverity.Error ? "ERROR" : "warn")} [{qf.Check}]{(qf.Scene is not null ? " " + qf.Scene : "")} {qf.Message}");
+        QualityGate.AppendReport(Path.Combine(workDir, "quality-report.json"), Path.GetFileName(workDir), "scene-speed", speedFindings);
+        Console.WriteLine($"  {QualityGate.OneLineSummary("scene-speed", speedFindings)}");
+        QualityGate.ThrowOnErrors(speedFindings, "scene-speed", workDir);
+    }
 
     // Image batch gate at prep end (Ronaldo 2026-11-25: near-identical
     // statue photos scenes 5+6 and a byte-identical clip scenes 26+31
@@ -920,6 +1049,9 @@ async Task<int> RunPrepResumeAsync(string workDir)
     PrepContext.Current ??= new PrepIdentity(Path.GetFileName(workDir), topic);
     Console.WriteLine($"Workspace: {workDir}");
     var (partial, completedActs) = await LoadPartialScriptAsync(workDir);
+    // Short-first (playbook #3): a resumed short-first prep keeps its flag
+    // from the marker file (the CLI flag is not re-passed on resume).
+    var resumeShortFirst = File.Exists(Path.Combine(workDir, "short-first"));
     // A partial only ever exists for long-form (short-form has no acts).
     // The total is derived from the profile, not the stored value: older
     // checkpoints recorded 4 for the news path, which only has 3 acts.
@@ -934,7 +1066,7 @@ async Task<int> RunPrepResumeAsync(string workDir)
     if (completedActs >= totalActs)
     {
         Console.WriteLine("  All acts are already saved - finalizing the partial as the full script.");
-        return await FinishPrepAsync(workDir, partial, null, false);
+        return await FinishPrepAsync(workDir, partial, null, false, shortFirst: resumeShortFirst);
     }
     var snapshotPath = Path.Combine(workDir, "trend-snapshot.txt");
     var trendContext = File.Exists(snapshotPath) ? await File.ReadAllTextAsync(snapshotPath) : null;
@@ -968,7 +1100,7 @@ async Task<int> RunPrepResumeAsync(string workDir)
         DeletePartialScriptFiles(workDir);
         throw;
     }
-    return await FinishPrepAsync(workDir, script, null, false);
+    return await FinishPrepAsync(workDir, script, null, false, shortFirst: resumeShortFirst);
 }
 
 // The branded intro bumper as scene zero - shared by --prep and --manual, since a
@@ -1062,9 +1194,9 @@ async Task SynthesizeAtomicAsync(ITtsProvider tts, string text, string language,
 
 // A truncated MP3 is still parseable, so "file exists" is not proof the
 // audio is complete. Sanity-check the duration against the narration
-// length: at ~170 wpm (+10% rate) a narration of N words takes ~N/2.83s,
-// so anything under 40% of a conservative 150-wpm estimate (N/2.5s) is
-// treated as truncated and re-synthesized. Deliberately loose - it only
+// length: at ~189 wpm (0% rate; measured ~208 wpm at +10%) a narration
+// of N words takes ~N/3.15s, so anything under 40% of a conservative
+// 150-wpm estimate (N/2.5s) is treated as truncated and re-synthesized. Deliberately loose - it only
 // catches gross truncation, never legitimate delivery variation.
 bool IsPlausibleAudio(string narration, double durationSeconds)
 {
@@ -1964,6 +2096,21 @@ async Task<int> RunResumeAsync()
 
     await SaveScriptAsync(workDir, script);
 
+    // Scene-speed gate at prep end (Rishi 2026-11-28 pace verdict — same
+    // as FinishPrepAsync: a resumed prep completes the same way, so the
+    // same check applies). DurationSeconds only exists after TTS, so the
+    // per-scene speed check cannot fire at the pre-TTS script gate. Run
+    // it here, once, against the real audio — >260 wpm errors fail the
+    // prep, >230 wpm warns. Warnings are logged and recorded; errors throw.
+    {
+        var speedFindings = QualityGate.CheckSceneSpeed(script);
+        foreach (var qf in speedFindings)
+            Console.WriteLine($"  [quality:scene-speed] {(qf.Severity == QualitySeverity.Error ? "ERROR" : "warn")} [{qf.Check}]{(qf.Scene is not null ? " " + qf.Scene : "")} {qf.Message}");
+        QualityGate.AppendReport(Path.Combine(workDir, "quality-report.json"), Path.GetFileName(workDir), "scene-speed", speedFindings);
+        Console.WriteLine($"  {QualityGate.OneLineSummary("scene-speed", speedFindings)}");
+        QualityGate.ThrowOnErrors(speedFindings, "scene-speed", workDir);
+    }
+
     // Image batch gate at prep end (same as FinishPrepAsync — a resumed
     // prep completes the same way, so the same check applies).
     if (profile.UsesRemotionStills)
@@ -2397,6 +2544,14 @@ async Task<int> RunWritePropsAsync()
     var shortOutroAudio = profile.AllowsContextScenes
         ? await ResolveOutroAudioAsync(shortOutroSpoken, outroRate, outroPitch)
         : baseOutroAudio;
+    // Short-first (playbook #3): the long-form does not exist yet, so the
+    // vertical end card must not send viewers to a video that isn't there.
+    if (script.ShortFirst)
+    {
+        shortOutroLines = [.. baseOutroLines, "FULL STORY COMING TODAY"];
+        shortOutroSpoken = "The full story is coming later today — follow Spotlight Now so you don't miss it.";
+        shortOutroAudio = await ResolveOutroAudioAsync(shortOutroSpoken, outroRate, outroPitch);
+    }
 
     // Vertical scene trim (same as --assemble): the Short is trimmed to whole
     // scenes that fit the vertical cap, since Reels reject anything over it.
@@ -2469,15 +2624,21 @@ async Task<int> RunCheckQualityAsync()
         all.AddRange(findings);
     }
 
-    // Script: no topic is stored in the job, so the title-keyword
-    // checks are skipped in check mode (passing the title as its own
-    // topic would be circular); hook, questions, speculation,
-    // structure, pace and description checks all still run. The craft
-    // gate (correctness / scene fit / retention + SEO) runs too — its
-    // topic-dependent checks (description keywords, tag coverage,
-    // stuffing) skip without a topic, but the rest are topic-free.
-    var scriptFindings = QualityGate.CheckScript(script, topic: null, outroLines: profile.OutroLines);
-    scriptFindings.AddRange(QualityGate.CheckScriptCraft(script, topic: null));
+    // Script: the job's stored topic (short-first marker, picked-topic
+    // background, prep.log — see ResolveJobTopic), falling back to the
+    // title, which is the topic headline. Passing a topic turns on the
+    // topic-dependent checks (title keywords, description keywords, tag
+    // coverage, stuffing) that used to skip in check mode. Note the
+    // title fallback makes the title-keywords check trivially pass (the
+    // keywords come from the title itself); the description/tag/stuffing
+    // checks still gain signal, and a stored topic is preferred whenever
+    // the job has one. Hook, questions, speculation, structure, pace
+    // and description checks all run either way. The craft gate
+    // (correctness / scene fit / retention + SEO) runs too.
+    var checkTopic = ResolveJobTopic(workDir, script);
+    Console.WriteLine($"  [quality:script] topic: {(checkTopic is null ? "(none)" : $"\"{checkTopic}\"")}");
+    var scriptFindings = QualityGate.CheckScript(script, topic: checkTopic, outroLines: profile.OutroLines);
+    scriptFindings.AddRange(QualityGate.CheckScriptCraft(script, topic: checkTopic));
     LogGate("script", scriptFindings);
 
     LogGate("images", QualityGate.CheckImagesBatch(workDir, script));
@@ -2883,6 +3044,14 @@ async Task<int> RunAssembleAsync()
     var shortOutroAudio = profile.AllowsContextScenes
         ? await ResolveOutroAudioAsync(shortOutroSpoken, outroRate, outroPitch)
         : baseOutroAudio;
+    // Short-first (playbook #3): the long-form does not exist yet, so the
+    // vertical end card must not send viewers to a video that isn't there.
+    if (script.ShortFirst)
+    {
+        shortOutroLines = [.. baseOutroLines, "FULL STORY COMING TODAY"];
+        shortOutroSpoken = "The full story is coming later today — follow Spotlight Now so you don't miss it.";
+        shortOutroAudio = await ResolveOutroAudioAsync(shortOutroSpoken, outroRate, outroPitch);
+    }
 
     // The outro card's rendered length (voiceover + trailing beat) counts
     // against the vertical cap - Reels reject anything over 90s, so the scene
@@ -2975,13 +3144,97 @@ async Task<int> RunAssembleAsync()
         await SaveScriptAsync(workDir, script);
     }
 
+    // Start-frame check (fix, 2026-12-01 — bypass close): the laptop
+    // finish path enforces frame 0 = star art, but the C# --assemble
+    // path never did, so a mis-rendered Short could ship with the wrong
+    // cover (every platform's cover defaults to frame 0). FAILS the
+    // assemble, before any sidecar is written. Vertical-only: the
+    // long-form's first frame is the hook, not a cover.
+    await VerifyVerticalStartFrameAsync(cfg, vertical, workDir);
+
+    // Designed vertical thumbnail (fix #6, 2026-12-01): the same
+    // verified real star photo + 1-3 hook words, composed for the
+    // 1080x1920 cover the Short ships with. Recorded on the vertical
+    // sidecar's ThumbnailPath below; the uploader prefers it as the
+    // Short cover. A failure here must never block the video — the
+    // Short's frame 0 is the star art (checked above), so the platform
+    // cover still shows the star.
+    string? verticalThumbPath = null;
+    try
+    {
+        string? verticalThumbBase = null;
+        for (int i = 1; i < script.Scenes.Count && verticalThumbBase is null; i++)
+        {
+            var scene = script.Scenes[i];
+            if (!string.IsNullOrWhiteSpace(scene.ImagePath) && File.Exists(scene.ImagePath))
+                verticalThumbBase = scene.ImagePath;
+            else if (!string.IsNullOrWhiteSpace(scene.LandscapeImagePath) && File.Exists(scene.LandscapeImagePath))
+                verticalThumbBase = scene.LandscapeImagePath;
+        }
+        if (verticalThumbBase is null && script.Scenes.Count > 0)
+        {
+            var scene = script.Scenes[0];
+            if (!string.IsNullOrWhiteSpace(scene.ImagePath) && File.Exists(scene.ImagePath))
+                verticalThumbBase = scene.ImagePath;
+            else if (!string.IsNullOrWhiteSpace(scene.LandscapeImagePath) && File.Exists(scene.LandscapeImagePath))
+                verticalThumbBase = scene.LandscapeImagePath;
+        }
+        if (verticalThumbBase is null)
+        {
+            Console.WriteLine("Thumbnail: no still art for the vertical variant — the Short ships without a designed cover (frame 0 is the star art, so the platform cover still shows the star).");
+        }
+        else
+        {
+            var verticalThumb = await ThumbnailBuilder.BuildVerticalVariantAsync(
+                cfg, script, verticalThumbBase, Path.ChangeExtension(vertical, ".thumb.jpg"));
+            verticalThumbPath = verticalThumb.Path;
+            Console.WriteLine(
+                $"Thumbnail: vertical variant {Path.GetFileName(verticalThumb.Path)} words='{verticalThumb.Words}' font={verticalThumb.FontSizePx} " +
+                $"320px text height={verticalThumb.TextHeightAt320Px:F1}px mobile-check={(verticalThumb.MobileCheckPass ? "PASS" : "WARN")}.");
+        }
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"Thumbnail: vertical variant build failed ({ex.Message}) — the Short ships without a designed cover (job {Path.GetFileName(workDir)}).");
+    }
+
     // Canonical hashtags (review 2026-11-22, SEO #6): the Short's captions
     // reuse the long-form Description's hashtag line, so a video and its
     // own Short never drift apart. Reels keeps up to 8, TikTok up to 4
     // (the first ones are the most specific — channel, then topic).
     var canonicalTags = CanonicalHashtags(script.Description);
+    if (canonicalTags.Count == 0)
+    {
+        // Fix (2026-12-01): a description with no hashtags anywhere used
+        // to fall through silently, and every Short caption shipped
+        // hashtag-less. On the trendlinenow path the description contract
+        // always carries a hashtag line (7-12 tags, channel first), so a
+        // missing one means the description is malformed — fail the
+        // finish instead of shipping hashtag-less captions. Other
+        // profiles may legitimately have no hashtag line: loud warning
+        // + a quality-report note, and the captions ship as written.
+        var jobId = Path.GetFileName(workDir);
+        var noTags = $"[{jobId}] NO CANONICAL HASHTAGS: description line 2 carries no hashtags and no other line does either — the Short captions will ship with NO hashtags on any platform.";
+        if (profile.Id == "trendlinenow")
+        {
+            QualityGate.AppendReport(Path.Combine(workDir, "quality-report.json"), jobId, "hashtags",
+                [new QualityFinding("hashtags", "no-canonical-hashtags", QualitySeverity.Error, noTags)]);
+            throw new InvalidOperationException(noTags + " Fix script.json Description line 2 (add the 7-12 hashtag line, channel first) and re-run --assemble.");
+        }
+        Console.WriteLine($"WARNING: {noTags}");
+        QualityGate.AppendReport(Path.Combine(workDir, "quality-report.json"), jobId, "hashtags",
+            [new QualityFinding("hashtags", "no-canonical-hashtags", QualitySeverity.Warning, noTags)]);
+    }
     var shortReelsCaption = WithCanonicalHashtags(script.ReelsCaption, canonicalTags, maxHashtags: 8, maxLength: 300);
     var shortTikTokCaption = WithCanonicalHashtags(script.TikTokCaption, canonicalTags, maxHashtags: 4, maxLength: 150);
+    // Threads (fix, 2026-12-01): the Short sidecar had no Threads
+    // caption override, so Threads fell back to the YouTube description
+    // (with the #Shorts marker). Threads takes the TikTok caption (or
+    // the Reels caption when the TikTok one is empty), same 4 canonical
+    // hashtags, fitted to Threads' 500-character post limit.
+    var shortThreadsCaption = WithCanonicalHashtags(
+        string.IsNullOrWhiteSpace(script.TikTokCaption) ? script.ReelsCaption : script.TikTokCaption,
+        canonicalTags, maxHashtags: 4, maxLength: 500);
 
     await new Sidecar
     {
@@ -2990,9 +3243,24 @@ async Task<int> RunAssembleAsync()
         // vertical format, so the suffix adds nothing — and it pushed #2's
         // Short title to 85 chars. The description keeps its #Shorts
         // hashtag (the YouTube marker); only the title drops it.
-        Title = Text.Fit(script.Title, 100),
+        // Fix #7 (Rishi 2026-11-28): when the prep applied the title
+        // pick, the Short takes variant 2 (already trimmed to <=60 by
+        // the pick) instead of the long-form title. Jobs prepped before
+        // the fix carry TitlePickApplied=false and keep the plain title.
+        // Short-first (playbook #3): the Short IS the product, so it takes
+        // the winner itself (script.Title), not variant 2.
+        Title = script.ShortFirst
+            ? Text.Fit(script.Title, 60)
+            : script.TitlePickApplied && script.TitleVariants.Count > 1
+                ? Text.Fit(script.TitleVariants[1], 60)
+                : Text.Fit(script.Title, 100),
         Description = $"{shortReelsCaption}\n\n#Shorts",
-        Tags = GiggleGarden.Shared.SeoScore.TrimTagsForYouTube([.. script.Tags.Take(12), "shorts"]),
+        // Fix #1 (2026-12-01): the profile's BaseTags are re-applied here,
+        // at sidecar-write time — the expert panel hand-edits script.json
+        // and can strip the brand tags from script.Tags, and the sidecar
+        // is what the Uploader reads. Base tags first (they are the
+        // evergreen ones), then the topic tags, "shorts" last.
+        Tags = GiggleGarden.Shared.SeoScore.TrimTagsForYouTube([.. TagsWithBaseTags(profile, script.Tags).Take(12), "shorts"]),
         Approved = false,
         Language = language!,
         Aspect = "vertical",
@@ -3000,8 +3268,13 @@ async Task<int> RunAssembleAsync()
         Channel = profile.Id,
         Targets = [.. cfg.VerticalTargets],
         TitleVariants = script.TitleVariants,
+        TitleFormulaType = string.IsNullOrWhiteSpace(script.TitleFormulaType) ? null : script.TitleFormulaType,
+        LongFormTitleVariantIndex = script.ShortFirst ? null : (script.TitlePickApplied ? 0 : null),
+        ShortTitleVariantIndex = script.ShortFirst ? 0 : (script.TitlePickApplied && script.TitleVariants.Count > 1 ? 1 : null),
+        ShortFirst = script.ShortFirst ? true : null,
         HookText = script.Scenes.Count > 0 ? script.Scenes[0].Narration : null,
         CommentPrompt = string.IsNullOrWhiteSpace(script.CommentPrompt) ? null : script.CommentPrompt,
+        ThumbnailPath = verticalThumbPath,
         HookScore = script.HookScore,
         SeoScore = script.SeoScoreValue,
         LoudnessLUFS = -14,
@@ -3012,6 +3285,7 @@ async Task<int> RunAssembleAsync()
             [Platforms.Instagram] = shortReelsCaption,
             [Platforms.Facebook] = shortReelsCaption,
             [Platforms.TikTok] = shortTikTokCaption,
+            [Platforms.Threads] = shortThreadsCaption,
         },
     }.SaveAsync(vertical, msg => Console.WriteLine($"  [sidecar] {msg}"));
     rendered.Add(vertical);
@@ -3153,7 +3427,10 @@ async Task<int> RunAssembleAsync()
     {
         Title = script.Title,
         Description = landscapeDescription,
-        Tags = GiggleGarden.Shared.SeoScore.TrimTagsForYouTube(script.Tags),
+        // Fix #1 (2026-12-01): same BaseTags re-application as the Short
+        // sidecar — the panel's hand-edit must not strip the brand tags
+        // from the long-form's published tags either.
+        Tags = GiggleGarden.Shared.SeoScore.TrimTagsForYouTube(TagsWithBaseTags(profile, script.Tags)),
         Approved = false,
         Language = language!,
         Aspect = "landscape",
@@ -3161,6 +3438,9 @@ async Task<int> RunAssembleAsync()
         Channel = profile.Id,
         Targets = [.. cfg.LandscapeTargets],
         TitleVariants = script.TitleVariants,
+        TitleFormulaType = string.IsNullOrWhiteSpace(script.TitleFormulaType) ? null : script.TitleFormulaType,
+        LongFormTitleVariantIndex = script.TitlePickApplied ? 0 : null,
+        ShortTitleVariantIndex = script.TitlePickApplied && script.TitleVariants.Count > 1 ? 1 : null,
         HookText = script.Scenes.Count > 0 ? script.Scenes[0].Narration : null,
         CommentPrompt = string.IsNullOrWhiteSpace(script.CommentPrompt) ? null : script.CommentPrompt,
         Chapters = chapters,
@@ -3638,15 +3918,199 @@ static string WithCanonicalHashtags(string caption, IReadOnlyList<string> canoni
     text = System.Text.RegularExpressions.Regex.Replace(text, @"\s{2,}", " ").Trim();
     var tags = canonical.Take(maxHashtags).ToList();
     if (tags.Count == 0) return Text.Fit(text, maxLength);
-    var tagStr = string.Join(" ", tags);
-    var room = maxLength - tagStr.Length - 1;
-    // Floor guard (R6): if the canonical tags leave too little room for
-    // any caption text, keep the text and drop the tags. The old code
-    // clamped room to 0 and returned hashtags only, wiping the caption.
     const int MinCaptionTextRoom = 20;
-    if (room < MinCaptionTextRoom) return Text.Fit(text, maxLength);
-    var fitted = Text.Fit(text, room, ellipsis: "");
-    return $"{fitted} {tagStr}".Trim();
+    while (true)
+    {
+        var tagStr = string.Join(" ", tags);
+        var room = maxLength - tagStr.Length - 1;
+        // Floor guard (R6): if the canonical tags leave too little room for
+        // any caption text, keep the text and drop the tags. The old code
+        // clamped room to 0 and returned hashtags only, wiping the caption.
+        if (room < MinCaptionTextRoom) return Text.Fit(text, maxLength);
+        if (text.Length <= room) return $"{text} {tagStr}".Trim();
+        // Boundary cut (fix, 2026-12-01): cut at the last sentence/clause
+        // boundary at or before room, never mid-word — the old
+        // Text.Fit(text, room, ellipsis: "") cut "her" mid-phrase.
+        if (CutCaptionAtBoundary(text, room) is { } fitted)
+            return $"{fitted} {tagStr}".Trim();
+        // No boundary inside room: the text is one unbroken run. Drop the
+        // least specific hashtag (canonical order is most-specific first,
+        // so the tail is the least specific) and retry with the extra
+        // room, rather than truncating a word. With no hashtags left
+        // there is nothing to drop, so hard-truncate as a last resort.
+        tags.RemoveAt(tags.Count - 1);
+        if (tags.Count == 0) return Text.Fit(text, maxLength);
+    }
+}
+
+// Last sentence/clause boundary at or before room: the cut keeps the
+// punctuation (".", "!", "?", ",", ";", "—") or drops the space, and
+// trims the tail. Returns null when the first `room` characters hold no
+// boundary at all (one unbroken run) — the caller drops a hashtag
+// instead of cutting mid-word.
+static string? CutCaptionAtBoundary(string text, int room)
+{
+    var limit = Math.Min(room, text.Length);
+    for (var i = limit - 1; i >= 0; i--)
+    {
+        var ch = text[i];
+        if (ch == ' ')
+        {
+            var cut = text[..i].TrimEnd();
+            return cut.Length == 0 ? null : cut;
+        }
+        if (ch is '.' or '!' or '?' or ',' or ';' or '—')
+        {
+            var cut = text[..(i + 1)].TrimEnd();
+            return cut.Length == 0 ? null : cut;
+        }
+    }
+    return null;
+}
+
+// Fix #1 (2026-12-01): re-apply the profile's BaseTags at sidecar-write
+// time. The expert panel hand-edits script.json and can strip the brand
+// tags from script.Tags; the sidecar is what the Uploader reads, so the
+// base tags must be re-applied here — on both sidecars and on every path
+// (assemble and resume), not at prep time. Base tags first (they are the
+// evergreen ones), then the script's tags; de-duplicated
+// case-insensitively, each tag normalized (lowercase, trimmed, collapsed
+// spaces). Normalization is inline here — ScriptGenerator.NormalizeTag
+// is private and owned by another fix, and it also splits CamelCase,
+// which sidecar tags must not do (a tag is already a search phrase).
+static List<string> TagsWithBaseTags(ContentProfile profile, IEnumerable<string> scriptTags)
+{
+    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    var tags = new List<string>();
+    foreach (var tag in profile.BaseTags.Concat(scriptTags))
+    {
+        var normalized = NormalizeSidecarTag(tag);
+        if (normalized.Length == 0 || !seen.Add(normalized)) continue;
+        tags.Add(normalized);
+    }
+    return tags;
+}
+
+static string NormalizeSidecarTag(string tag)
+{
+    if (string.IsNullOrWhiteSpace(tag)) return "";
+    return System.Text.RegularExpressions.Regex.Replace(tag.Trim().ToLowerInvariant(), @"\s+", " ");
+}
+
+// Fix #1 (2026-12-01): the job's stored topic for --check-quality, so
+// the topic-dependent script checks (title keywords, description
+// keywords, tag coverage, stuffing) run instead of skipping on
+// topic: null. Sources, in order:
+//   1. the short-first marker file ("topic: ..." — the exact --topic),
+//   2. picked-topic-background.txt (the picked story headline, in
+//      double quotes on the first line),
+//   3. prep.log ("for the picked story \"...\"" / "Background for \"...\""),
+//   4. fallback: script.Title — the title IS the topic headline.
+// Returns null only when there is no record and no title.
+static string? ResolveJobTopic(string workDir, VideoScript script)
+{
+    var shortFirstPath = Path.Combine(workDir, "short-first");
+    if (File.Exists(shortFirstPath))
+    {
+        foreach (var line in File.ReadLines(shortFirstPath))
+        {
+            if (line.StartsWith("topic:", StringComparison.OrdinalIgnoreCase))
+            {
+                var topic = line["topic:".Length..].Trim();
+                if (!string.IsNullOrWhiteSpace(topic)) return topic;
+            }
+        }
+    }
+    var pickedPath = Path.Combine(workDir, "picked-topic-background.txt");
+    if (File.Exists(pickedPath))
+    {
+        var firstLine = File.ReadLines(pickedPath).FirstOrDefault();
+        if (ExtractQuotedTopic(firstLine) is { } pickedTopic) return pickedTopic;
+    }
+    var prepLogPath = Path.Combine(workDir, "prep.log");
+    if (File.Exists(prepLogPath))
+    {
+        foreach (var line in File.ReadLines(prepLogPath))
+        {
+            if (line.Contains("for the picked story \"", StringComparison.Ordinal) ||
+                line.Contains("Background for \"", StringComparison.Ordinal))
+            {
+                if (ExtractQuotedTopic(line) is { } logTopic) return logTopic;
+            }
+        }
+    }
+    return string.IsNullOrWhiteSpace(script.Title) ? null : script.Title;
+}
+
+static string? ExtractQuotedTopic(string? line)
+{
+    if (string.IsNullOrWhiteSpace(line)) return null;
+    var start = line.IndexOf('"');
+    if (start < 0) return null;
+    var end = line.IndexOf('"', start + 1);
+    if (end <= start + 1) return null;
+    var topic = line[(start + 1)..end].Trim();
+    return topic.Length == 0 ? null : topic;
+}
+
+// Start-frame check (fix, 2026-12-01 — bypass close): the laptop finish
+// path enforces frame 0 = star art, but the C# --assemble path never
+// did. Extracts frame 0 of the vertical render and compares its 8x8
+// average hash to the job's scene00-art.png, reusing QualityGate's aHash
+// helpers (threshold <= 12/64, the same band as the Python
+// check_short_start_frame and the QualityGate near-duplicate threshold).
+// THROWS on any failure — a wrong cover ships nowhere — including when
+// scene00-art.png is missing for a vertical assemble. The temp frame
+// grab is removed either way.
+async Task VerifyVerticalStartFrameAsync(GenConfig cfg, string verticalPath, string workDir)
+{
+    // Face-visibility check (Kylie 2026-12-02) is NOT here: it lives in
+    // production/finish-chunks.py (check_frame0_face, called from
+    // check_short_start_frame). The aHash below only proves frame 0 IS
+    // the star art — the vertical center-crop can still cut the face
+    // off at an edge, and that needs a face detector (OpenCV Haar
+    // cascades). There is no OpenCV, no System.Drawing and no ML face
+    // model in this sandbox (VideoGen.csproj carries only the
+    // Configuration packages; QualityGate decodes images via ffmpeg),
+    // and adding Emgu CV would be a large new native dependency for a
+    // check the shipping path already enforces: laptop renders finish
+    // through finish-chunks.py, where the face check runs on the final
+    // vertical frame 0 and FAILS the finish when no face is fully
+    // visible. This --assemble path is the secondary route (local
+    // renders); do not loosen the aHash here to compensate.
+    var jobId = Path.GetFileName(workDir);
+    var starArtPath = Path.Combine(workDir, "scene00-art.png");
+    if (!File.Exists(starArtPath))
+        throw new InvalidOperationException(
+            $"[{jobId}] Start-frame check FAILED: scene00-art.png is missing for the vertical assemble — the Short's frame 0 cannot be verified as the star art. Re-run --prep to regenerate scene 0 art, or restore the file, then re-run --assemble.");
+    var framePath = Path.Combine(workDir, "start-frame-check.jpg");
+    try
+    {
+        await VideoAssembler.ExtractThumbnailFrameAsync(cfg, verticalPath, 0, framePath);
+        var (frameGray, frameReason) = QualityGate.LoadGray256(framePath);
+        var (starGray, starReason) = QualityGate.LoadGray256(starArtPath);
+        if (frameGray is null)
+            throw new InvalidOperationException(
+                $"[{jobId}] Start-frame check FAILED: could not decode frame 0 of {Path.GetFileName(verticalPath)} ({frameReason}).");
+        if (starGray is null)
+            throw new InvalidOperationException(
+                $"[{jobId}] Start-frame check FAILED: could not decode scene00-art.png ({starReason}).");
+        var distance = QualityGate.HammingDistance(
+            QualityGate.ComputeAverageHash(frameGray), QualityGate.ComputeAverageHash(starGray));
+        var size = new FileInfo(framePath).Length;
+        Console.WriteLine(
+            $"[{jobId}] Start-frame check: {Path.GetFileName(verticalPath)} frame 0 vs star art aHash distance {distance}/64 (threshold <= 12), frame-0 JPEG {size} bytes.");
+        if (distance > QualityGate.NearDuplicateMaxHashDistance)
+            throw new InvalidOperationException(
+                $"[{jobId}] Start-frame check FAILED: frame 0 is NOT the star art (aHash distance {distance}/64 > 12) — the Short would ship with the wrong cover. Fix the render and re-run --assemble.");
+        if (size < 80_000)
+            Console.WriteLine(
+                $"[{jobId}] Start-frame check WARNING: frame 0 is small for 1080x1920 ({size} bytes) — check the star photo is sharp (a soft source upscales soft).");
+    }
+    finally
+    {
+        try { if (File.Exists(framePath)) File.Delete(framePath); } catch { /* best effort */ }
+    }
 }
 
 ContentProfile ApplyAssetMapping(ContentProfile p)

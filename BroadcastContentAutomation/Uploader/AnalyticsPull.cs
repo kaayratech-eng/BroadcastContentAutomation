@@ -36,6 +36,69 @@ public sealed class AnalyticsPull
     public const string ChannelMetrics = "views,estimatedMinutesWatched,subscribersGained,subscribersLost";
     public const string DailyMetrics = "views,subscribersGained";
 
+    // §7 (aggressive-growth playbook, 2026-11-28): traffic sources +
+    // Intro retention. Verified live 2026-11-28 against the channel's own
+    // token (read-only probes, no writes):
+    // - Traffic source: the traffic-source report's ONLY metrics are
+    //   engagedViews/views/estimatedMinutesWatched — adding
+    //   subscribersGained 400s ("query is not supported"), so subs
+    //   gained per 1,000 views by source is NOT computable from the API
+    //   (Studio-only). Dimensions video,insightTrafficSourceType with a
+    //   multi-value video== filter returns 200 with real rows (Messi
+    //   long: 2 views YT_SEARCH, 1 YT_CHANNEL, 1 NO_LINK_OTHER), so the
+    //   per-video breakdown batches 10 ids/call exactly like the
+    //   per-video query. A single-id batch uses dimensions
+    //   insightTrafficSourceType + filter video==ID (also verified 200).
+    //   Cap: the report errors when (# videos) x (# days) exceeds 50,000
+    //   — 10 ids over the pull's range stays far below it.
+    // - Retention: dimensions elapsedVideoTimeRatio + metrics
+    //   audienceWatchRatio,relativeRetentionPerformance, filter video==ID
+    //   (single video only, per the API docs) returns 200 — but 0 rows
+    //   for every video at this channel's view count (most-viewed video:
+    //   4 views). YouTube suppresses retention below a view threshold,
+    //   so Intro % is null until a video grows; the fetch is 1 call per
+    //   video with views, skipped when the duration is unknown.
+    // - Shorts→long-form clicks: there is no click metric for the
+    //   Related Video link, and the traffic-source detail report rejects
+    //   SHORTS as a source (live 400). The measurable proxy is long-form
+    //   views with traffic source SHORTS (see the brief).
+    // Analytics API calls consume no Data API quota (separate API).
+    public const string TrafficSourceMetrics = "views,estimatedMinutesWatched";
+    public const string TrafficSourceDimensions = "video,insightTrafficSourceType";
+    public const string RetentionMetrics = "audienceWatchRatio,relativeRetentionPerformance";
+    public const string RetentionDimensions = "elapsedVideoTimeRatio";
+
+    // Intro %: the audienceWatchRatio at the retention-curve point
+    // nearest 30 seconds into the video (30 / durationSeconds, on the
+    // API's 0.01-step elapsedVideoTimeRatio grid). Null when there are no
+    // retention points or the duration is unknown/non-positive. A video
+    // shorter than 30s resolves to the last point (ratio 1.00).
+    // Pure function so tests can pin the nearest-point rule, including
+    // ties (the earlier point wins — points are scanned in ascending order).
+    public static double? IntroRetentionAt30s(IReadOnlyList<(double Ratio, double WatchRatio)> points, double durationSeconds)
+    {
+        if (points.Count == 0 || durationSeconds <= 0 || double.IsNaN(durationSeconds) || double.IsInfinity(durationSeconds))
+            return null;
+        var target = 30.0 / durationSeconds;
+        var best = points[0];
+        var bestGap = Math.Abs(best.Ratio - target);
+        foreach (var p in points.Skip(1))
+        {
+            var gap = Math.Abs(p.Ratio - target);
+            if (gap < bestGap) { best = p; bestGap = gap; }
+        }
+        return best.WatchRatio;
+    }
+
+    // YouTube Data API durations are ISO 8601 ("PT11M1S"). Null on
+    // missing/garbled input — the caller skips the retention query then.
+    public static double? ParseIso8601DurationSeconds(string? iso)
+    {
+        if (string.IsNullOrWhiteSpace(iso)) return null;
+        try { return System.Xml.XmlConvert.ToTimeSpan(iso).TotalSeconds; }
+        catch (Exception) { return null; }
+    }
+
     public sealed record FetchResult(
         Dictionary<string, VideoStats> ByVideo,
         long ChannelViews,
@@ -143,6 +206,60 @@ public sealed class AnalyticsPull
                 }
             }
 
+            // §7 traffic-source breakdown, same 10-id batches as above.
+            // The traffic-source report errors when (# videos) x (# days)
+            // exceeds 50,000 — 10 ids over the pull's range stays far below
+            // it. One call per batch; Analytics calls consume no Data API quota.
+            // A video with traffic rows but no per-video row still counts as
+            // having an Analytics row (its views are the sum of its sources).
+            foreach (var batch in videoIds.Chunk(10))
+            {
+                var valid = batch.Where(IsValidVideoId).ToArray();
+                if (valid.Length == 0) continue;
+                var req = _analytics.Reports.Query();
+                req.Ids = "channel==MINE";
+                req.StartDate = startDate;
+                req.EndDate = endDate;
+                req.Metrics = TrafficSourceMetrics;
+                // Multi-value video== filter + video dimension returns the
+                // per-video split (verified live). A single-id batch drops
+                // the video dimension — filter-only shape (also verified).
+                req.Dimensions = valid.Length > 1 ? TrafficSourceDimensions : "insightTrafficSourceType";
+                req.Filters = "video==" + string.Join(",", valid);
+                req.Sort = "-views";
+                var resp = await req.ExecuteAsync(ct);
+                var idx = ColumnIndex(resp.ColumnHeaders);
+                var hasVideoCol = idx.ContainsKey("video");
+                foreach (var row in resp.Rows ?? [])
+                {
+                    var id = hasVideoCol ? Cell(row, idx, "video") : valid[0];
+                    if (string.IsNullOrWhiteSpace(id)) continue;
+                    var source = Cell(row, idx, "insightTrafficSourceType");
+                    if (string.IsNullOrWhiteSpace(source)) continue;
+                    var traffic = new TrafficSourceRow(source, (long)Num(row, idx, "views"), Num(row, idx, "estimatedMinutesWatched"));
+                    withAnalyticsRow.Add(id);
+                    if (byVideo.TryGetValue(id, out var cur))
+                    {
+                        // Replace, don't append: the query covers the whole
+                        // range, so one batch's rows are the full breakdown.
+                        byVideo[id] = cur with { TrafficSources = [.. cur.TrafficSourcesOrEmpty, traffic] };
+                    }
+                    else
+                    {
+                        byVideo[id] = new VideoStats(
+                            Views: traffic.Views,
+                            EstimatedMinutesWatched: traffic.EstimatedMinutesWatched,
+                            AverageViewDurationSeconds: 0,
+                            AverageViewPercentage: 0,
+                            SubscribersGained: 0,
+                            SubscribersLost: 0,
+                            Likes: 0,
+                            Comments: 0,
+                            TrafficSources: [traffic]);
+                    }
+                }
+            }
+
             // Channel totals over the same range (no dimensions).
             var totalsReq = _analytics.Reports.Query();
             totalsReq.Ids = "channel==MINE";
@@ -174,13 +291,17 @@ public sealed class AnalyticsPull
                 daily.Add(new AnalyticsLog.DailyPoint(Cell(row, dIdx, "day"), (long)Num(row, dIdx, "views"), (long)Num(row, dIdx, "subscribersGained")));
 
             // Data API statistics (1 unit per call, up to 50 ids).
+            // contentDetails rides on the same call at no extra quota:
+            // duration is what locates the 30s point on the retention
+            // curve below.
+            var durations = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
             var fallbackViews = 0L;
             var fallbackVideos = 0;
             foreach (var batch in videoIds.Chunk(50))
             {
                 var valid = batch.Where(IsValidVideoId).ToArray();
                 if (valid.Length == 0) continue;
-                var list = _youtube.Videos.List("statistics");
+                var list = _youtube.Videos.List("statistics,contentDetails");
                 list.Id = string.Join(",", valid);
                 var videos = await list.ExecuteAsync(ct);
                 units++;
@@ -191,14 +312,16 @@ public sealed class AnalyticsPull
                     var views = (long)(s?.ViewCount ?? 0);
                     var likes = (long)(s?.LikeCount ?? 0);
                     var comments = (long)(s?.CommentCount ?? 0);
+                    var duration = ParseIso8601DurationSeconds(v.ContentDetails?.Duration);
+                    if (duration.HasValue) durations[v.Id] = duration.Value;
                     if (byVideo.TryGetValue(v.Id, out var cur))
                     {
-                        byVideo[v.Id] = cur with { Likes = likes, Comments = comments };
+                        byVideo[v.Id] = cur with { Likes = likes, Comments = comments, VideoDurationSeconds = duration ?? cur.VideoDurationSeconds };
                     }
                     else if (views > 0 || likes > 0 || comments > 0)
                     {
                         // No Analytics row yet (processing lag) but public stats exist.
-                        byVideo[v.Id] = new VideoStats(views, 0, 0, 0, 0, 0, likes, comments);
+                        byVideo[v.Id] = new VideoStats(views, 0, 0, 0, 0, 0, likes, comments, VideoDurationSeconds: duration);
                         // Provenance for the brief label: these views are
                         // Data API public counts, not Analytics rows. Only
                         // videos that actually contribute fallback views
@@ -207,6 +330,39 @@ public sealed class AnalyticsPull
                         if (views > 0) { fallbackViews += views; fallbackVideos++; }
                     }
                 }
+            }
+
+            // §7 Intro retention: one call per video with views — the API
+            // requires a single-video filter for the retention report, so
+            // this cannot batch. Videos with no views and videos whose
+            // duration is unknown are skipped (no retention rows exist for
+            // the former; the 30s point is unlocatable for the latter);
+            // a later pull retries them. A video whose retention rows are
+            // still suppressed (live: 0 rows at 4 views) keeps Intro null
+            // and UpdateStatsAsync leaves any previously stored value alone.
+            foreach (var id in videoIds.Where(IsValidVideoId).ToList())
+            {
+                if (!byVideo.TryGetValue(id, out var cur) || cur.Views <= 0) continue;
+                if (!durations.TryGetValue(id, out var duration)) continue;
+                var req = _analytics.Reports.Query();
+                req.Ids = "channel==MINE";
+                req.StartDate = startDate;
+                req.EndDate = endDate;
+                req.Metrics = RetentionMetrics;
+                req.Dimensions = RetentionDimensions;
+                req.Filters = "video==" + id;
+                req.Sort = RetentionDimensions;
+                var resp = await req.ExecuteAsync(ct);
+                var idx = ColumnIndex(resp.ColumnHeaders);
+                var points = new List<(double Ratio, double WatchRatio)>();
+                foreach (var row in resp.Rows ?? [])
+                {
+                    var ratio = Num(row, idx, "elapsedVideoTimeRatio");
+                    points.Add((ratio, Num(row, idx, "audienceWatchRatio")));
+                }
+                var intro = IntroRetentionAt30s(points, duration);
+                if (intro.HasValue)
+                    byVideo[id] = cur with { IntroRetention30s = intro, VideoDurationSeconds = duration };
             }
 
             var noStats = videoIds.Count(id =>

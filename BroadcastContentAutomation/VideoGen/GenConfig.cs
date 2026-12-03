@@ -218,14 +218,14 @@ record GenConfig
     public int RemotionRenderTimeoutMinutes { get; init; } = 180;
 
     // Public YouTube Data API key (no OAuth - Google Cloud Console -> Credentials ->
-    // API key, with "YouTube Data API v3" enabled) used to pull real trending kids'
+    // API key, with "YouTube Data API v3" enabled) used to pull real trending
     // titles as topic inspiration when --topic is not given. Separate from the
     // Uploader's OAuth client secret, which is a heavier credential for a different job.
     public string YouTubeApiKey { get; init; } = "";
 
-    // Which ContentProfile this run's content identity comes from. "gigglegarden" is
-    // the only one that exists today; --profile overrides this per invocation.
-    public string Profile { get; init; } = "gigglegarden";
+    // Which ContentProfile this run's content identity comes from. "trendlinenow"
+    // (Spotlight Now) is the default; --profile overrides this per invocation.
+    public string Profile { get; init; } = "trendlinenow";
 
     public string SubtitleFontPath { get; init; } = @"C:\Windows\Fonts\NirmalaB.ttf"; // covers Devanagari + Gurmukhi
     public int SubtitleMaxLines { get; init; } = 3;

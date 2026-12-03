@@ -149,6 +149,23 @@ class VideoScript
     public List<string> TitleVariants { get; set; } = [];
     public string CommentPrompt { get; set; } = "";
 
+    // Fix #7 (Rishi 2026-11-28, title formula + pick rule): set by
+    // FinishPrepAsync when the pick rule runs — the winner becomes
+    // Title, TitleVariants is reordered [winner, Short, 2nd Short], and
+    // TitleFormulaType records the winner's angle. True only on scripts
+    // prepped after this fix; false on every older script (their titles
+    // were never picked, and the Short must keep the plain title —
+    // the pick rule applies to new preps from Taylor onward).
+    public bool TitlePickApplied { get; set; }
+    public string TitleFormulaType { get; set; } = "";
+
+    // Short-first (playbook #3, Rishi 2026-11-28): this script was generated
+    // with --short-first — a fast vertical Short for breaking news. The Short
+    // IS the product (no long-form in this job), so the finish step gives it
+    // the title-pick winner and the "full story coming today" end card, and
+    // the prep never consumes the daily long-form slot.
+    public bool ShortFirst { get; set; }
+
     // Human-readable description of this video's narration pacing (e.g. "calm, slow, soft"
     // for Bedtime). Set by us from ScriptGenerator.FormatVoiceProfile, not the model - the
     // actual rate/pitch TtsClient applies come from that same table, so this field can never
@@ -413,6 +430,7 @@ static class ScriptGenerator
         var formatDef = PickFormat(profile, formatOverride);
         var (contentRules, colourGuidance, thumbnailGuidance, introThird, musicMenu, hashtagExamples, longFormContentRules) =
             formatDef.Instructions;
+        hashtagExamples = BuildHashtagExamples(topic, hashtagExamples);
         var effectiveContentRules = longForm ? (longFormContentRules ?? contentRules) : contentRules;
 
         var langName = Text.LanguageName(language);
@@ -611,6 +629,10 @@ This format's specific requirements ({{formatDef.Id}}):
 - Title <=90 chars in {{langName}}, written for search. {{profile.TitleGuidance}}
   A single ALL-CAPS word for emphasis is fine HERE - titles are not spoken -
   but nowhere else.
+- titleVariants: exactly 3 titles for the SAME story, differing by ANGLE,
+  each following the formula above - (a) a stakes statement, (b) a "Why + fact"
+  statement, (c) a stat-led title. Same 50-70 chars, same rules (name first,
+  no emoji/hashtag/exclamation, number only when it is a story stat).
 - Description in {{langName}}, in this order:
   line 1: {{profile.BuildDescriptionHookGuidance(formatDef.IsCalm)}}
   line 2: 7-12 hashtags on ONE line, near the TOP, not at the bottom. First the
@@ -647,6 +669,7 @@ This format's specific requirements ({{formatDef.Id}}):
 Respond ONLY with JSON, no markdown fences:
 {
   "title": "...",
+  "titleVariants": ["...", "...", "..."],
   "description": "...",
   "tiktokCaption": "...",
   "reelsCaption": "...",
@@ -792,7 +815,10 @@ Respond ONLY with JSON, no markdown fences:
         script.SeoScoreValue = GiggleGarden.Shared.SeoScore.ScoreTitle(script.Title);
         script.HookScore = script.Scenes.Count > 0
             ? GiggleGarden.Shared.SeoScore.ScoreHook(script.Scenes[0].Narration) : 0;
-        script.TitleVariants = GiggleGarden.Shared.SeoScore.TitleVariants(script.Title);
+        // Fix #7: the model now returns its own 3 angle-variants (see the
+        // prompt's titleVariants field) — only derive the mechanical
+        // fallback when it returned none.
+        if (script.TitleVariants.Count == 0) script.TitleVariants = GiggleGarden.Shared.SeoScore.TitleVariants(script.Title);
         if (string.IsNullOrWhiteSpace(script.CommentPrompt) && script.Scenes.Count > 0)
             script.CommentPrompt = $"Which part of {script.CharacterName}'s story surprised you most? Tell us in the comments.";
 
@@ -1053,13 +1079,56 @@ Respond ONLY with JSON, no markdown fences:
             .Where(t => t.Length > 0));
     }
 
+    // Dynamic hashtag examples (Fix 3, 2026-12-01): the static format
+    // examples ("#SpotlightNow #bollywood #hollywood #entertainment")
+    // teach the model generic tags; deriving 3-4 from this video's star
+    // + topic words teaches it topic-specific ones instead (e.g.
+    // "#SpotlightNow #SelenaGomez #Wondermind #Case"). The channel tag
+    // stays first, then the star's full name joined as one hashtag,
+    // then topic keywords in topic order (a multi-word phrase keyword
+    // joins the same way). Falls back to the static set when no
+    // star/topic resolves, or when the topic is too thin to yield the
+    // channel + at least 2 topic tags. The prompt line "favour
+    // {{hashtagExamples}} where they fit" is unchanged — only the value
+    // it interpolates becomes dynamic.
+    internal static string BuildHashtagExamples(string? topic, string staticExamples)
+    {
+        if (string.IsNullOrWhiteSpace(topic)) return staticExamples;
+        var tags = new List<string> { "#SpotlightNow" };
+        var star = StarRanking.TryMatchStar(topic);
+        if (star is not null)
+        {
+            var starTag = "#" + string.Concat(star.Value.Star.Name
+                .Split([' ', '-', '\''], StringSplitOptions.RemoveEmptyEntries)
+                .Select(w => char.ToUpperInvariant(w[0]) + w[1..].ToLowerInvariant()));
+            if (!tags.Contains(starTag, StringComparer.OrdinalIgnoreCase)) tags.Add(starTag);
+        }
+        foreach (var keyword in QualityGate.TopicKeywords(topic))
+        {
+            if (tags.Count >= 4) break;
+            var tag = "#" + string.Concat(keyword
+                .Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                .Select(w => char.ToUpperInvariant(w[0]) + w[1..]));
+            if (tag.Length <= 1) continue;
+            if (tags.Any(t => t.Equals(tag, StringComparison.OrdinalIgnoreCase))) continue;
+            // A keyword already inside the star tag ("selena" in
+            // "#SelenaGomez") adds nothing as its own example.
+            if (tags.Any(t => t.Contains(tag[1..], StringComparison.OrdinalIgnoreCase))) continue;
+            tags.Add(tag);
+        }
+        return tags.Count >= 3 ? string.Join(" ", tags) : staticExamples;
+    }
+
     // Long-form floors (2026-11-22, raised same day per Rishi: videos must be
     // 8+ minutes from video #4 - video #3 landed 5m31s on ~4,000 chars).
     // A truncated act salvaged thin used to ship a short video silently, below
     // the 8-minute bar. Fail loudly when the script is grossly short (clearly
     // broken generation), and warn loudly when it is under the bar but still
-    // shippable. Math at the real ~170 wpm pace (2.83 w/s, ~5.9 chars/word):
-    // 7,500 chars ~= 450s narration ~= 8m20s of video with the 0.5s tails.
+    // shippable. Math at the measured 0%-rate pace (~189 wpm, 3.15 w/s,
+    // ~5.9 chars/word): 7,500 chars ~= 400s narration ~= 7m20s of video
+    // with the 0.75s tails. (At the old assumed 170 wpm the same 7,500
+    // chars read as ~450s / 8m20s — the slower real pace is one reason
+    // videos landed short of the 8-minute bar.)
     //
     // Scene-count floor (review #2 B17/A5, fix sequence #2 ITEM 4): chars
     // alone cannot catch a thin script — a 40-scene script at 150
@@ -1090,7 +1159,7 @@ Respond ONLY with JSON, no markdown fences:
 
     internal static void ValidateLongFormFloors(int sceneCount, int totalChars, PrepIdentity? context = null)
     {
-        var estSeconds = totalChars / 5.9 / 2.83; // ~5.9 chars/word, ~170 wpm
+        var estSeconds = totalChars / 5.9 / 3.15; // ~5.9 chars/word, ~189 wpm at the 0% TTS rate (calibrated from measured delivery: ~208 wpm at +10%)
         if (sceneCount < LongFormMinScenes)
             throw new Exception(
                 $"{FloorFailurePrefix}: {sceneCount} scenes, {totalChars} chars " +
@@ -1119,6 +1188,7 @@ Respond ONLY with JSON, no markdown fences:
         var formatDef = PickFormat(profile, formatOverride);
         var (contentRules, colourGuidance, thumbnailGuidance, introThird, musicMenu, hashtagExamples, longFormContentRules) =
             formatDef.Instructions;
+        hashtagExamples = BuildHashtagExamples(topic, hashtagExamples);
         var effectiveContentRules = longForm ? (longFormContentRules ?? contentRules) : contentRules;
 
         var langName = Text.LanguageName(language);
@@ -1174,7 +1244,7 @@ Respond ONLY with JSON, no markdown fences:
                 happened). This act also carries the full title/description response below,
                 so it is kept shorter than the acts that follow - those ask for more scenes
                 each (see GenerateNewsContinuationActAsync) to reach a full 50-60 scene,
-                8-12 minute video narrated at ~170 words per minute. Do
+                8-12 minute video narrated at ~190 words per minute. Do
                 not try to tell the whole story here - hook the viewer, establish what
                 happened and the stakes, and leave the backstory and the resolution for
                 the acts that follow.
@@ -1190,7 +1260,7 @@ Respond ONLY with JSON, no markdown fences:
               - Keep each scene's narration under 180 characters, and aim for 150-180
                 characters per scene - write TWO full sentences per scene, not one-liners.
                 A long-form video needs roughly 7,500+ characters of narration to reach
-                8 minutes at ~170 words per minute; short one-liner scenes are the most
+                8 minutes at ~190 words per minute; short one-liner scenes are the most
                 common reason a video lands under the 8-minute bar, so do not write them.
                 It is burned into the video as an on-screen subtitle, and long lines do not
                 fit the frame - break a longer beat into two consecutive scenes (each with its own visualGroup and image prompt - the picture changes with every scene) rather than writing one long line.
@@ -1286,11 +1356,18 @@ This format's specific requirements ({{formatDef.Id}}):
 - Title <=90 chars in {{langName}}, written for search. {{profile.TitleGuidance}}
   A single ALL-CAPS word for emphasis is fine HERE - titles are not spoken -
   but nowhere else.
+- titleVariants: exactly 3 titles for the SAME story, differing by ANGLE,
+  each following the formula above - (a) a stakes statement, (b) a "Why + fact"
+  statement, (c) a stat-led title. Same 50-70 chars, same rules (name first,
+  no emoji/hashtag/exclamation, number only when it is a story stat).
 - Description in {{langName}}: line 1: {{profile.BuildDescriptionHookGuidance(formatDef.IsCalm)}}
   line 2: 7-12 hashtags on ONE line, near the TOP (channel first, then 3-4 topic-specific -
   favour {{hashtagExamples}} where they fit - then broad ones).
   then: a short paragraph naming what this video is and who it is for ({{profile.AudienceDescriptorLine}}).
-- tags: 5-10 topical tags for THIS video only, mixing {{langName}} and English.
+- tags: 10-15 topical tags for THIS video only, mixing {{langName}} and English.
+  Include the star's full name as one tag, the event's key phrases, and
+  2-3 evergreen variants that stay searchable after the news fades (the
+  star's name + "news" / "update" / "interview").
   Write the exact search phrases viewers type into YouTube, lowercase with
   spaces (e.g. "gta 6", "grand theft auto 6", "vice city", "donald trump",
   "fbi hacked") — not CamelCase ("GTA6", "ViceCity"), not single words,
@@ -1317,6 +1394,7 @@ This format's specific requirements ({{formatDef.Id}}):
 Respond ONLY with JSON, no markdown fences:
 {
   "title": "...",
+  "titleVariants": ["...", "...", "..."],
   "description": "...",
   "tiktokCaption": "...",
   "reelsCaption": "...",
@@ -1441,7 +1519,7 @@ Respond ONLY with JSON, no markdown fences:
             ValidateLongFormFloors(script.Scenes.Count, totalChars, context);
             var totalWords = script.Scenes.Sum(s => s.Narration.Split(
                 [' ', '\t', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries).Length);
-            var estSeconds = totalWords / 2.83; // ~170 wpm at the +10% TTS rate
+            var estSeconds = totalWords / 3.15; // ~189 wpm at the 0% TTS rate (calibrated from measured delivery: ~208 wpm at +10%)
             if (totalChars < LongFormWarnChars)
                 Console.WriteLine(
                     $"  WARNING: long-form script is under the 8-minute / ~7,500-char bar: " +
@@ -1474,7 +1552,10 @@ Respond ONLY with JSON, no markdown fences:
         script.SeoScoreValue = GiggleGarden.Shared.SeoScore.ScoreTitle(script.Title);
         script.HookScore = script.Scenes.Count > 0
             ? GiggleGarden.Shared.SeoScore.ScoreHook(script.Scenes[0].Narration) : 0;
-        script.TitleVariants = GiggleGarden.Shared.SeoScore.TitleVariants(script.Title);
+        // Fix #7: the model now returns its own 3 angle-variants (see the
+        // prompt's titleVariants field) — only derive the mechanical
+        // fallback when it returned none.
+        if (script.TitleVariants.Count == 0) script.TitleVariants = GiggleGarden.Shared.SeoScore.TitleVariants(script.Title);
         if (string.IsNullOrWhiteSpace(script.CommentPrompt))
             script.CommentPrompt = "What do you think happens next? Tell us in the comments.";
 
@@ -1669,7 +1750,7 @@ Universal requirements (apply to every scene):
 - {{sceneCountLine}}{{sceneCountNote}}
 - Keep each scene's narration under 180 characters, and aim for 150-180 - two full
   sentences per scene, not one-liners. A long-form video needs roughly 7,500+
-  characters of narration to reach 8 minutes at ~170 words per minute. It is burned
+  characters of narration to reach 8 minutes at ~190 words per minute. It is burned
   into the video as an on-screen subtitle, and long lines do not fit the frame - break
   a longer beat into two consecutive scenes (each with its own visualGroup and image prompt - the picture changes with every scene) rather than writing one long line.
 - Write narration in {{langName}}, ordinary sentence case. Never put a word in ALL CAPITALS

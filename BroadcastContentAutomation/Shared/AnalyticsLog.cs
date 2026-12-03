@@ -34,7 +34,56 @@ public sealed class AnalyticsEntry
     public long Likes { get; set; }
     public long Comments { get; set; }
     public DateTimeOffset? StatsUpdatedAt { get; set; }
+
+    // Fix #7 (Rishi 2026-11-28, title formula pattern log): the winning
+    // title's formula type ("stakes" | "why-fact" | "stat-led", copied
+    // from the sidecar at publish time) and the views/CTR snapshots
+    // stamped by the pull the first time a row is >=7 / >=14 days old.
+    // Impressions and CTR are Studio-only (the Analytics API does not
+    // expose them), so Ctr/CtrDay7/CtrDay14 stay 0 unless a manual CSV
+    // import supplies them. All null/0 on old rows, which load fine.
+    public string? TitleFormulaType { get; set; }
+    public long? ViewsDay7 { get; set; }
+    public long? ViewsDay14 { get; set; }
+    public double? CtrDay7 { get; set; }
+    public double? CtrDay14 { get; set; }
+
+    // §7 (aggressive-growth playbook, 2026-11-28): traffic-source
+    // breakdown per video (views + watch time by source) and Intro %
+    // (share of viewers still watching at 30s). All default empty/null
+    // so old log lines deserialize unchanged.
+    // TrafficSources is replaced wholesale by each pull that returns
+    // rows for the video; a pull with no rows leaves the previous
+    // breakdown in place (see UpdateStatsAsync).
+    public List<TrafficSourceRow> TrafficSources { get; set; } = [];
+    // 0-1, null when YouTube returned no retention rows for the video
+    // (at this channel's view count it returns none — see the fetcher).
+    public double? IntroRetention30s { get; set; }
+    // Video duration in seconds (Data API contentDetails), the denominator
+    // the fetcher used to locate the 30s point on the retention curve.
+    public double? VideoDurationSeconds { get; set; }
+    // Day-7 / day-14 snapshots, stamped exactly like ViewsDay7/Day14
+    // (first pull at age >=7d / >=14d, never overwritten): Intro % and
+    // search-driven (YT_SEARCH) views at that age. Stamped only when
+    // the pull actually measured the value — a pull with no retention
+    // rows or no traffic rows stamps nothing.
+    public double? IntroRetention30sDay7 { get; set; }
+    public double? IntroRetention30sDay14 { get; set; }
+    public long? SearchViewsDay7 { get; set; }
+    public long? SearchViewsDay14 { get; set; }
+
+    // Views from one traffic-source type (e.g. "YT_SEARCH"). 0 when the
+    // breakdown has no row for that source.
+    public long ViewsFromSource(string sourceType)
+        => TrafficSources.Where(t => t.SourceType.Equals(sourceType, StringComparison.OrdinalIgnoreCase)).Sum(t => t.Views);
 }
+
+/// One traffic-source row for one video (YouTube Analytics API traffic
+/// source report): views + watch time that arrived via this source.
+/// The API exposes ONLY views/estimatedMinutesWatched here — there is no
+/// subscribersGained by source, so subs-per-1,000-views by source cannot
+/// be computed from the API (Studio-only). See AnalyticsPull.
+public sealed record TrafficSourceRow(string SourceType, long Views, double EstimatedMinutesWatched);
 
 /// One video's stats as pulled from the YouTube APIs (fix #4).
 /// Ctr is deliberately NOT here: the Analytics API v2 does not expose
@@ -44,6 +93,9 @@ public sealed class AnalyticsEntry
 /// Google's issue tracker marks it intended behaviour). Those two numbers
 /// are Studio-only; the Reporting API's reach reports carry them as daily
 /// CSV jobs, which is a follow-up, not part of this pull.
+/// TrafficSources / IntroRetention30s / VideoDurationSeconds (§7,
+/// 2026-11-28) default to empty/null so every existing call site compiles
+/// unchanged; the fetcher fills them when the API returns rows.
 public sealed record VideoStats(
     long Views,
     double EstimatedMinutesWatched,
@@ -52,7 +104,13 @@ public sealed record VideoStats(
     long SubscribersGained,
     long SubscribersLost,
     long Likes,
-    long Comments);
+    long Comments,
+    IReadOnlyList<TrafficSourceRow>? TrafficSources = null,
+    double? IntroRetention30s = null,
+    double? VideoDurationSeconds = null)
+{
+    public IReadOnlyList<TrafficSourceRow> TrafficSourcesOrEmpty => TrafficSources ?? [];
+}
 
 public static class AnalyticsLog
 {
@@ -199,6 +257,63 @@ public static class AnalyticsLog
             entry.Likes = s.Likes;
             entry.Comments = s.Comments;
             entry.StatsUpdatedAt = DateTimeOffset.UtcNow;
+            // §7 (2026-11-28): a pull that measured the new fields
+            // replaces them; a pull that measured nothing leaves the
+            // previous values in place — an empty traffic breakdown or
+            // a missing retention curve is "not measured yet", never
+            // "measured zero". Traffic-source rows are cumulative over
+            // the pull's range, so a real empty result only happens
+            // for a video with no views at all.
+            if (s.TrafficSourcesOrEmpty.Count > 0)
+                entry.TrafficSources = s.TrafficSourcesOrEmpty.ToList();
+            if (s.IntroRetention30s.HasValue)
+                entry.IntroRetention30s = s.IntroRetention30s;
+            if (s.VideoDurationSeconds.HasValue)
+                entry.VideoDurationSeconds = s.VideoDurationSeconds;
+            // Fix #7 pattern log: stamp the day-7 / day-14 snapshots the
+            // first time a pull sees the row at that age. The pull runs
+            // weekly, so the stamp lands within a few days of the true
+            // day — it is the first pull at age >=7d / >=14d, not an
+            // exact-day reading. A row with no usable PublishedAt never
+            // stamps (its age is unknowable). Once stamped, a snapshot
+            // is never overwritten — later pulls only fill the missing one.
+            if (entry.PublishedAt > new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero))
+            {
+                var age = DateTimeOffset.UtcNow - entry.PublishedAt;
+                if (age >= TimeSpan.FromDays(7) && entry.ViewsDay7 is null)
+                {
+                    entry.ViewsDay7 = s.Views;
+                    entry.CtrDay7 = entry.Ctr;
+                }
+                if (age >= TimeSpan.FromDays(14) && entry.ViewsDay14 is null)
+                {
+                    entry.ViewsDay14 = s.Views;
+                    entry.CtrDay14 = entry.Ctr;
+                }
+                // §7 stamps, same rule (first pull at that age, never
+                // overwritten) and only when this pull measured the
+                // value: Intro % needs retention rows, search views
+                // need traffic-source rows. A pull that measured
+                // neither stamps neither — the snapshot stays open
+                // for a later pull instead of freezing an unknown as 0.
+                var searchViews = s.TrafficSourcesOrEmpty
+                    .Where(t => t.SourceType.Equals("YT_SEARCH", StringComparison.OrdinalIgnoreCase))
+                    .Sum(t => t.Views);
+                if (age >= TimeSpan.FromDays(7))
+                {
+                    if (entry.IntroRetention30sDay7 is null && s.IntroRetention30s.HasValue)
+                        entry.IntroRetention30sDay7 = s.IntroRetention30s;
+                    if (entry.SearchViewsDay7 is null && s.TrafficSourcesOrEmpty.Count > 0)
+                        entry.SearchViewsDay7 = searchViews;
+                }
+                if (age >= TimeSpan.FromDays(14))
+                {
+                    if (entry.IntroRetention30sDay14 is null && s.IntroRetention30s.HasValue)
+                        entry.IntroRetention30sDay14 = s.IntroRetention30s;
+                    if (entry.SearchViewsDay14 is null && s.TrafficSourcesOrEmpty.Count > 0)
+                        entry.SearchViewsDay14 = searchViews;
+                }
+            }
             updated++;
         }
         if (updated > 0)
@@ -317,6 +432,84 @@ public static class AnalyticsLog
             }
         }
         sb.AppendLine();
+        sb.AppendLine("## Traffic sources — §7 (YouTube Analytics API)");
+        sb.AppendLine();
+        sb.AppendLine("Per-video views by traffic source. Browse = BROWSE_FEATURES, Search = YT_SEARCH, Suggested = RELATED_VIDEO, Shorts = SHORTS, Channel page = YT_CHANNEL; anything else is grouped as Other. The traffic-source report returns only views and watch time — it has no subscribersGained — so subs gained per 1,000 views by source cannot be computed from the API and stays Studio-only. CTR by source is Studio-only too: the API exposes no impressions at all.");
+        sb.AppendLine();
+        if (withStats.Count == 0)
+        {
+            sb.AppendLine("(none yet)");
+        }
+        else
+        {
+            // Fixed order: the §7 sources first, then Channel, then Other.
+            (string Label, string Type)[] named =
+            [
+                ("Search", "YT_SEARCH"),
+                ("Browse", "BROWSE_FEATURES"),
+                ("Suggested", "RELATED_VIDEO"),
+                ("Shorts", "SHORTS"),
+                ("Channel", "YT_CHANNEL"),
+            ];
+            foreach (var e in withStats.OrderByDescending(e => e.Views))
+            {
+                if (e.TrafficSources.Count == 0)
+                {
+                    sb.AppendLine($"- \"{e.Title}\" ({e.VideoId}) — {e.Views} views, no traffic-source rows yet");
+                    continue;
+                }
+                var parts = named
+                    .Select(n => (n.Label, Views: e.ViewsFromSource(n.Type)))
+                    .Where(p => p.Views > 0)
+                    .Select(p => $"{p.Label} {p.Views}")
+                    .ToList();
+                // "Other" is the traffic rows themselves, not Views minus
+                // the named buckets: Views can come from the Data API
+                // fallback (no traffic rows) and must never be relabelled.
+                var other = e.TrafficSources
+                    .Where(t => named.All(n => !n.Type.Equals(t.SourceType, StringComparison.OrdinalIgnoreCase)))
+                    .Sum(t => t.Views);
+                if (other > 0) parts.Add($"Other {other}");
+                sb.AppendLine($"- \"{e.Title}\" ({e.VideoId}) — {e.Views} views: {(parts.Count == 0 ? "—" : string.Join(", ", parts))}");
+            }
+            var channelParts = named
+                .Select(n => (n.Label, Views: withStats.Sum(e => e.ViewsFromSource(n.Type))))
+                .Where(p => p.Views > 0)
+                .Select(p => $"{p.Label} {p.Views}")
+                .ToList();
+            var channelOther = withStats
+                .SelectMany(e => e.TrafficSources)
+                .Where(t => named.All(n => !n.Type.Equals(t.SourceType, StringComparison.OrdinalIgnoreCase)))
+                .Sum(t => t.Views);
+            if (channelOther > 0) channelParts.Add($"Other {channelOther}");
+            sb.AppendLine($"Channel totals by source: {(channelParts.Count == 0 ? "—" : string.Join(", ", channelParts))}");
+            // Search-driven views per video is the §7 weekly SEO check.
+            var searchTotal = withStats.Sum(e => e.ViewsFromSource("YT_SEARCH"));
+            var topSearch = withStats.OrderByDescending(e => e.ViewsFromSource("YT_SEARCH")).First();
+            sb.AppendLine(topSearch.ViewsFromSource("YT_SEARCH") > 0
+                ? $"Search drove {searchTotal} view(s) in total; top search video is \"{topSearch.Title}\" ({topSearch.VideoId}) with {topSearch.ViewsFromSource("YT_SEARCH")}."
+                : $"Search drove {searchTotal} view(s) in total; no video has a search-driven view yet.");
+        }
+        sb.AppendLine();
+        sb.AppendLine("## Intro retention — first 30 seconds (§7)");
+        sb.AppendLine();
+        sb.AppendLine("Intro % is the share of viewers still watching at 30 seconds (audienceWatchRatio at the retention-curve point nearest 30s). YouTube returns no retention rows for videos with only a handful of views, so expect blanks until a video grows.");
+        sb.AppendLine();
+        if (withStats.Count == 0)
+        {
+            sb.AppendLine("(none yet)");
+        }
+        else
+        {
+            foreach (var e in withStats.OrderByDescending(e => e.Views))
+            {
+                var intro = e.IntroRetention30s is null
+                    ? "— (no retention data yet)"
+                    : $"{e.IntroRetention30s:0%}";
+                sb.AppendLine($"- \"{e.Title}\" ({e.VideoId}, {e.Aspect}) — Intro 30s: {intro}");
+            }
+        }
+        sb.AppendLine();
         sb.AppendLine("## Shorts → long-form funnel proxy");
         sb.AppendLine();
         sb.AppendLine("The API does not expose Related Video clicks, so the proxy is Short views vs long-form views, plus subscribers per 1,000 views on each side.");
@@ -335,6 +528,20 @@ public static class AnalyticsLog
         sb.AppendLine($"| Shorts | {shorts.Count} | {ShortViews()} | {shorts.Sum(e => e.SubscribersGained)} | {SubsPer1k(shorts):0.00} |");
         sb.AppendLine($"| Long-form | {longs.Count} | {LongViews()} | {longs.Sum(e => e.SubscribersGained)} | {SubsPer1k(longs):0.00} |");
         sb.AppendLine();
+        // §7 (2026-11-28): the sharper proxy — long-form views whose
+        // traffic source is SHORTS (a viewer who reached the long-form
+        // from a Short, i.e. via the Related Video link). The API has no
+        // click count for that link, and the traffic-source detail report
+        // rejects SHORTS as a source (live 400), so true clicks stay
+        // Studio-only; this is views, not clicks.
+        var shortsSourceLongViews = longs.Sum(e => e.ViewsFromSource("SHORTS"));
+        sb.AppendLine($"Long-form views that arrived from Shorts (traffic source SHORTS): {shortsSourceLongViews}.");
+        if (ShortViews() > 0)
+        {
+            var proxyPct = 100.0 * shortsSourceLongViews / ShortViews();
+            sb.AppendLine($"Proxy Shorts→long-form click-through: {shortsSourceLongViews} SHORTS-source long-form views / {ShortViews()} Short views = {proxyPct:0.00}%.");
+        }
+        sb.AppendLine();
         sb.AppendLine("## Last 28 days (views per day)");
         sb.AppendLine();
         if (ctx.Daily.Count == 0)
@@ -349,8 +556,35 @@ public static class AnalyticsLog
         sb.AppendLine();
         sb.AppendLine("## CTR — why it is blank");
         sb.AppendLine();
-        sb.AppendLine("Thumbnail impressions and impression CTR are NOT exposed by the YouTube Analytics API: `reports.query` returns 400 `Unknown identifier` for `impressions` / `impressionClickThroughRate` (verified against the API metrics reference and a live test; Google marks it intended behaviour). They are Studio-only. The YouTube Reporting API's reach reports (`channel_reach_basic_a1`) do carry `video_thumbnail_impressions` and `video_thumbnail_impressions_ctr` as daily CSV jobs, 48–72h behind — a possible follow-up; it is not built into this pull.");
+        sb.AppendLine("Thumbnail impressions and impression CTR are NOT exposed by the YouTube Analytics API: `reports.query` returns 400 `Unknown identifier` for `impressions` / `impressionClickThroughRate` (verified against the API metrics reference and a live test; Google marks it intended behaviour). They are Studio-only. The YouTube Reporting API's reach reports (`channel_reach_basic_a1`) do carry `video_thumbnail_impressions` and `video_thumbnail_impressions_ctr` as daily CSV jobs, 48–72h behind — a possible follow-up; it is not built into this pull. The same gap covers CTR by traffic source: without impressions there is no per-source CTR either (§7).");
         sb.AppendLine();
+        // Fix #7 pattern log (Rishi 2026-11-28): group the videos that
+        // carry a title-formula type by that type, with the day-7 / day-14
+        // snapshots the pull stamps (first pull at age >=7d / >=14d).
+        // Raw counts only — no verdict until 10-20 videos carry a type.
+        // Impressions/CTR at day 7/14 are Studio-only; the day-7/14 CTR
+        // columns fill only when a manual CSV import supplies a Ctr.
+        var withFormula = byId.Where(e => !string.IsNullOrWhiteSpace(e.TitleFormulaType)).ToList();
+        if (withFormula.Count > 0)
+        {
+            sb.AppendLine("## Title formula pattern log");
+            sb.AppendLine();
+            sb.AppendLine("Formula types compared across videos (fix #7). Day-7 / day-14 views are the snapshots stamped by the first pull at that age — not exact-day readings. Do not declare a winning formula type until 10–20 videos carry one.");
+            sb.AppendLine();
+            foreach (var group in withFormula.GroupBy(e => e.TitleFormulaType).OrderBy(g => g.Key))
+            {
+                var gViews = group.Sum(e => e.Views);
+                sb.AppendLine($"- **{group.Key}**: {group.Count()} video(s), {gViews} views now");
+            }
+            sb.AppendLine();
+            foreach (var e in withFormula.OrderBy(e => e.PublishedAt))
+            {
+                var day7 = e.ViewsDay7 is null ? "day 7: —" : $"day 7: {e.ViewsDay7} views";
+                var day14 = e.ViewsDay14 is null ? "day 14: —" : $"day 14: {e.ViewsDay14} views";
+                sb.AppendLine($"- \"{e.Title}\" ({e.VideoId}, {e.TitleFormulaType}) — {e.Views} views now, {day7}, {day14}");
+            }
+            sb.AppendLine();
+        }
         sb.AppendLine("## What this changes");
         sb.AppendLine();
         sb.AppendLine("The log now holds real numbers, so `Summarize()` — the brief VideoGen feeds into the next script prompt — finally learns from this channel's own data instead of generic advice. At this scale that mostly means: keep publishing, keep the packaging fixes landing, and let the numbers accumulate before judging any pattern.");
@@ -376,6 +610,13 @@ public static class AnalyticsLog
         var questionTitles = withStats.Count(e => e.Title.Contains('?'));
         if (questionTitles > 0)
             sb.AppendLine($"Note: {questionTitles} of these titles are questions — compare their views to statement titles before reusing a pattern.");
+        // Fix #7: formula-type counts feed the learning loop so the next
+        // script prompt can see which title angles the channel has
+        // actually shipped. Counts only — no verdict at this scale.
+        var formulaGroups = byId.Where(e => !string.IsNullOrWhiteSpace(e.TitleFormulaType))
+            .GroupBy(e => e.TitleFormulaType).ToList();
+        if (formulaGroups.Count > 0)
+            sb.AppendLine("Title formulas shipped: " + string.Join(", ", formulaGroups.Select(g => $"{g.Key} ×{g.Count()}")) + ".");
         return sb.ToString();
     }
 }

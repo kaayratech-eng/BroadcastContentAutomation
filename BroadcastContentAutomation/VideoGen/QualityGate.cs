@@ -80,6 +80,21 @@ internal sealed class QualityReport
     public string Status => HasErrors ? "FAIL" : WarningCount > 0 ? "WARN" : "PASS";
 }
 
+// One image-relevance verdict from the Gemini judge: a 0-100 score for
+// how well the image illustrates the scene, plus a one-sentence reason.
+internal sealed record RelevanceVerdict(int Score, bool Relevant, string Reason);
+
+// Options for the image-relevance gate (step 7). Judge is an injectable
+// (imagePath, narration, story) -> verdict-or-null, for tests; when
+// null the gate shells out to the Gemini judge helper. CachePath
+// defaults to <jobDir>/relevance-cache.json; tests pass a temp path so
+// no fixture job dir is polluted with a cache file.
+internal sealed record RelevanceOptions(
+    Func<string, string, string, RelevanceVerdict?>? Judge = null,
+    string? GeminiHelperPath = null,
+    string JudgeModel = "gemini-3.1-flash-lite",
+    string? CachePath = null);
+
 internal static class QualityGate
 {
     // ------------------------------------------------------------------
@@ -171,6 +186,39 @@ internal static class QualityGate
         {
             "ovhcloud", "pollinations", "ai-horde",
             "pollinations-keyed", "cloudflare-flux", "cloudflare-sdxl",
+        };
+
+    // Named-person art-source gate (Kylie 2026-12-02): the only
+    // ArtSources that count as a VERIFIED photo of a named person.
+    // "wikimedia-commons" is a real, freely-licensed photo from the
+    // Commons leg; "manual" is a photo a human placed and verified.
+    // Every other leg (FLUX / illustration, Pexels stock, OVH filler)
+    // cannot show a verified photo of a specific person.
+    internal static readonly HashSet<string> VerifiedPhotoArtSources =
+        new(StringComparer.OrdinalIgnoreCase) { "wikimedia-commons", "manual" };
+
+    // Surnames that are also ordinary English words ("a swift
+    // response", "a brown coat"). A title person's LAST name is only
+    // matched when it is NOT in this set — otherwise a Taylor Swift
+    // video would flag every scene that says "swift". Full name and
+    // first name still match.
+    internal static readonly HashSet<string> CommonWordSurnames =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "swift", "brown", "white", "black", "green", "king", "stone",
+            "long", "young", "ford", "cook", "reed", "fox", "wolf", "hart",
+            "cross", "day", "march", "may", "june", "april", "winter",
+            "summer", "snow", "rain", "rose", "gray", "grey", "hope", "grace",
+            "faith", "joy", "love", "light", "star", "moon", "sun", "sky",
+            "storm", "hall", "hill", "wood", "moore", "mills", "brooks",
+            "watts", "lane", "shaw", "wells", "ward", "vale", "wren", "york",
+            "steel", "sharp", "strong", "wise", "noble", "frank", "grant",
+            "ball", "bell", "carr", "cox", "gill", "holt", "jay", "lowe",
+            "mann", "nash", "neal", "owen", "pace", "rhodes", "rowe", "ryder",
+            "shore", "spencer", "starr", "thorne", "vaughn", "walsh",
+            "wilder", "zane", "banks", "woods", "fields", "frost", "chase",
+            "hunt", "west", "north", "south", "east", "cole", "reid", "dean",
+            "wade", "kane", "page", "rice",
         };
 
     // ------------------------------------------------------------------
@@ -496,8 +544,44 @@ internal static class QualityGate
         "than", "then", "says", "said", "amid", "among",
     ];
 
-    // Words-per-minute the pipeline targets (TTS +10% ≈ 165-175 wpm).
-    internal const double WordsPerMinute = 170;
+    // Words-per-minute the pipeline delivers at the 0% TTS rate, calibrated
+    // from measured delivery (Rishi 2026-11-28 pace verdict): ~208 wpm at
+    // +10% => ~189 wpm at 0% (208 / 1.10). The old 170 wpm figure was the
+    // assumed rate, never the measured one.
+    internal const double WordsPerMinute = 189;
+
+    // Per-scene speech speed (Rishi 2026-11-28 pace verdict): measured
+    // delivery at +10% was 205-216 wpm, not the ~170 wpm the code assumed,
+    // with single scenes up to 336 wpm. A scene's wpm comes from its real
+    // audio (narration words / DurationSeconds); DurationSeconds is 0
+    // before TTS, so pre-TTS runs skip the check silently and it fires on
+    // post-TTS re-checks (--check-quality, the prep-end gate). Scenes
+    // under 5 words are too short to measure meaningfully and are skipped.
+    // Warn >230 wpm, error >260 wpm.
+    internal static List<QualityFinding> CheckSceneSpeed(VideoScript script)
+    {
+        var findings = new List<QualityFinding>();
+        const string gate = "scene-speed";
+        var story = script.Scenes ?? [];
+        for (var i = 0; i < story.Count; i++)
+        {
+            if (IsBumperScene(script, i)) continue;
+            var narration = story[i].Narration ?? "";
+            var words = narration.Split([' ', '\t', '\n', '\r'],
+                StringSplitOptions.RemoveEmptyEntries).Length;
+            var dur = story[i].DurationSeconds;
+            if (words < 5 || dur <= 0) continue;
+            var wpm = words / dur * 60.0;
+            var label = $"scene{i}";
+            if (wpm > 260)
+                findings.Add(new(gate, "scene-speed", QualitySeverity.Error,
+                    $"Scene {i} speaks at {wpm:0} wpm (>260) — {words} words crammed into {dur:0.0}s; slow the delivery or split the scene.", label));
+            else if (wpm > 230)
+                findings.Add(new(gate, "scene-speed", QualitySeverity.Warning,
+                    $"Scene {i} speaks at {wpm:0} wpm (>230) — fast enough that a global audience will miss words; give it room.", label));
+        }
+        return findings;
+    }
 
     internal static List<QualityFinding> CheckScript(
         VideoScript script, string? topic = null,
@@ -582,6 +666,10 @@ internal static class QualityGate
             }
         }
 
+        // --- Scene speech speed: runs on real audio only (see
+        // CheckSceneSpeed — DurationSeconds is 0 before TTS).
+        findings.AddRange(CheckSceneSpeed(script));
+
         // --- Speculation: capped, and every speculative scene must carry a
         // recognised attribution phrase (the fact gate's list).
         var speculative = story
@@ -632,9 +720,9 @@ internal static class QualityGate
         var totalChars = story.Where((s, i) => !IsBumper(i)).Concat(brief).Sum(s => (s.Narration ?? "").Length);
         var minutes = totalChars / 5.0 / WordsPerMinute;
         if (minutes < 6)
-            Warn("pace", $"Implied length is {minutes:0.0} min (<6) at ~170 wpm — below the 8-12 min target; the video will feel thin.");
+            Warn("pace", $"Implied length is {minutes:0.0} min (<6) at ~189 wpm — below the 8-12 min target; the video will feel thin.");
         else if (minutes > 13)
-            Warn("pace", $"Implied length is {minutes:0.0} min (>13) at ~170 wpm — above the 8-12 min target; retention falls off a cliff past 12.");
+            Warn("pace", $"Implied length is {minutes:0.0} min (>13) at ~189 wpm — above the 8-12 min target; retention falls off a cliff past 12.");
 
         // --- Title quality (social-media rules).
         if (!string.IsNullOrWhiteSpace(script.Title) && !string.IsNullOrWhiteSpace(topic))
@@ -659,6 +747,66 @@ internal static class QualityGate
                 TopicKeywords(topic).Any(k => script.Title.Contains(k, StringComparison.OrdinalIgnoreCase));
             if (!hasDigit && !hasCapitalBeyondFirst && !hasTopicKeyword)
                 Warn("title-clickbait", "Title has no number, no named entity, and no topic keyword — pure clickbait with nothing concrete to rank on.");
+        }
+
+        // --- Title formula (fix #7, Rishi 2026-11-28): [star] +
+        // [event/stat] + [stakes or "Why" gap], 50-70 chars, hook in the
+        // first 50, star name first, no emoji/hashtag/exclamation. The
+        // pick rule (FinishPrepAsync) runs before this gate, so
+        // script.Title is already the picked winner and TitleVariants is
+        // already ordered [winner, Short, 2nd Short]. The strict checks
+        // (length band, name-first) are Errors only when the pick ran:
+        // scripts prepped before the fix (TitlePickApplied=false) get
+        // warnings instead, so --check-quality never fails a live video
+        // for a title written under the old rules. Banned characters are
+        // an Error on any title — they are never acceptable.
+        if (!string.IsNullOrWhiteSpace(script.Title))
+        {
+            var banned = GiggleGarden.Shared.TitleFormula.BannedChars(script.Title);
+            if (banned.Count > 0)
+                Error("title-formula-chars", $"Title contains banned character(s) ({string.Join(", ", banned)}) — titles carry no emoji, hashtag or exclamation mark.");
+            var strict = script.TitlePickApplied;
+            if (script.Title.Length is < 40 or > 80)
+            {
+                if (strict) Error("title-formula-length", $"Title is {script.Title.Length} chars — the formula band is 50-70 (gross violation outside 40-80).");
+                else Warn("title-formula-length", $"Title is {script.Title.Length} chars — the formula band is 50-70 (gross violation outside 40-80).");
+            }
+            else if (script.Title.Length is < 50 or > 70)
+                Warn("title-formula-length", $"Title is {script.Title.Length} chars — the formula band is 50-70 (hook in the first 50).");
+            var starForTitle = StarRanking.TryMatchStar(script.Title + " " + (topic ?? ""));
+            if (starForTitle is not null)
+            {
+                var names = new List<string> { starForTitle.Value.Star.Name };
+                names.AddRange(starForTitle.Value.Star.Aliases);
+                if (!GiggleGarden.Shared.TitleFormula.StartsWithStar(script.Title, names))
+                {
+                    if (strict) Error("title-formula-name", $"Title does not start with the star's name ('{starForTitle.Value.Star.Name}') — the formula is [star] + [event/stat] + [stakes or 'Why' gap], name first for search.");
+                    else Warn("title-formula-name", $"Title does not start with the star's name ('{starForTitle.Value.Star.Name}') — the formula is [star] + [event/stat] + [stakes or 'Why' gap], name first for search.");
+                }
+            }
+            if (GiggleGarden.Shared.TitleFormula.ContainsVaguePhrase(script.Title))
+                Warn("title-formula-vague", "Title uses a vague hype phrase ('big change' / 'shocking' / ...) without naming the change — name what changed.");
+        }
+        if (script.TitleVariants.Count > 0)
+        {
+            if (script.TitlePickApplied && script.TitleVariants.Count < 3)
+                Warn("title-variants-count", $"Only {script.TitleVariants.Count} title variant(s) — the model was asked for 3 by angle; the Short/2nd Short fall back when a slot is missing.");
+            foreach (var variant in script.TitleVariants)
+            {
+                if (string.IsNullOrWhiteSpace(variant)) continue;
+                var banned = GiggleGarden.Shared.TitleFormula.BannedChars(variant);
+                if (banned.Count > 0)
+                    Error("title-formula-chars", $"Title variant contains banned character(s) ({string.Join(", ", banned)}): \"{variant}\" — titles carry no emoji, hashtag or exclamation mark.");
+                if (variant.Length is < 50 or > 70)
+                    Warn("title-formula-length", $"Title variant is {variant.Length} chars (formula band 50-70): \"{variant}\"");
+            }
+            var types = script.TitleVariants
+                .Where(v => !string.IsNullOrWhiteSpace(v))
+                .Select(GiggleGarden.Shared.TitleFormula.Classify)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            if (script.TitleVariants.Count(v => !string.IsNullOrWhiteSpace(v)) >= 2 && types.Count < 2)
+                Warn("title-variants-angle", "Title variants differ by wording, not angle — they must cover distinct angles (stakes statement / 'Why + fact' / stat-led).");
         }
 
         // --- Description footer/disclaimer: the uploader appends both at
@@ -855,7 +1003,7 @@ internal static class QualityGate
         {
             if (isStory && label == "scene0" && IsBumperScene(script, 0)) continue;
             if (string.IsNullOrWhiteSpace(narration)) continue;
-            var trimmed = narration.Trim().TrimEnd('”', '"', '\'', ')', ']', ' ');
+            var trimmed = narration.Trim().TrimEnd('”', '’', '"', '\'', ')', ']', ' ');
             if (trimmed.Length == 0) continue;
             var last = trimmed[^1];
             if (last is not ('.' or '!' or '?' or '…'))
@@ -1114,13 +1262,59 @@ internal static class QualityGate
                 var prose = StripProseHashtags(script.Description);
                 var first200 = prose.Length > 200 ? prose[..200] : prose;
                 if (!topicKeywords.Any(k => first200.Contains(k, StringComparison.OrdinalIgnoreCase)))
-                    Warn("description-keywords", "The description's first 200 characters contain no topic keyword — search and feed truncation show the opening lines first; lead with the story's words.");
+                    Error("description-keywords", "The description's first 200 characters contain no topic keyword — search and feed truncation show the opening lines first; lead with the story's words.");
             }
+
+            // Description hashtag line (Fix 3, 2026-12-01): line 2 carries
+            // 7-12 hashtags, first #SpotlightNow, and >=3 containing a
+            // star/topic word. Warn on scripts prepped before the title
+            // pick (TitlePickApplied=false); Error once the pick ran —
+            // the same strictness pattern as the title-formula checks
+            // above, so --check-quality never fails a live video for a
+            // description written under the old rules. Skipped entirely
+            // when there is no topic (topicKeywords empty) or no
+            // description.
+            if (!string.IsNullOrWhiteSpace(script.Description))
+            {
+                var lines = script.Description.Split('\n');
+                var hashLine = lines.Length > 1 ? lines[1] : null;
+                var hashes = hashLine is null
+                    ? new List<string>()
+                    : Regex.Matches(hashLine, @"#[\p{L}\p{N}_]+").Select(m => m.Value).ToList();
+                void HashFinding(string message)
+                {
+                    if (script.TitlePickApplied) Error("description-hashtags", message);
+                    else Warn("description-hashtags", message);
+                }
+                if (hashes.Count == 0)
+                    HashFinding("Description line 2 carries no hashtags — line 2 is the hashtag line (7-12 tags, channel first, then topic-specific); without it the video has no hashtag surface where feeds look first.");
+                else
+                {
+                    if (hashes.Count is < 7 or > 12)
+                        HashFinding($"Description line 2 has {hashes.Count} hashtags (7-12 required) — too few reads as untagged, too many reads as spam.");
+                    if (!hashes[0].Equals("#SpotlightNow", StringComparison.OrdinalIgnoreCase))
+                        HashFinding($"Description line 2 starts with {hashes[0]}, not #SpotlightNow — the channel tag leads the hashtag line.");
+                    var topicHashCount = hashes.Count(h => HashtagCarriesTopicWord(h, topicKeywords));
+                    if (topicHashCount < 3)
+                        HashFinding($"Only {topicHashCount} of the line-2 hashtags carry a star/topic word (>=3 required) — the hashtag line must name the story, not just the channel and broad tags.");
+                }
+            }
+
             if ((script.Tags ?? []).Count > 0)
             {
                 var tagsText = string.Join(" ", script.Tags ?? []);
                 if (!topicKeywords.Any(k => tagsText.Contains(k, StringComparison.OrdinalIgnoreCase)))
-                    Warn("tag-coverage", "No tag contains a topic keyword — the tags don't cover the story's subject; add the words people search for.");
+                    Error("tag-coverage", "No tag contains a topic keyword — the tags don't cover the story's subject; add the words people search for.");
+                // Brand BaseTags (Fix 1 + Fix 2 of the SEO point): the
+                // final tag list must carry all 4 brand tags from
+                // TrendlineNowProfile.Value.BaseTags. The generator
+                // prepends them (ScriptGenerator), so a final list
+                // missing one was stripped or hand-built.
+                var missingBase = TrendlineNowProfile.Value.BaseTags
+                    .Where(b => !(script.Tags ?? []).Any(t => t.Equals(b, StringComparison.OrdinalIgnoreCase)))
+                    .ToList();
+                if (missingBase.Count > 0)
+                    Error("base-tags", $"Tags are missing brand BaseTag(s) ({string.Join(", ", missingBase)}) — the final tag list must carry all four brand tags (spotlight now, bollywood, hollywood, celebrity news).");
             }
             if (!string.IsNullOrWhiteSpace(script.Description) && !string.IsNullOrWhiteSpace(script.Title))
             {
@@ -1166,12 +1360,58 @@ internal static class QualityGate
 
     internal static List<string> TopicKeywords(string topic)
     {
-        return topic.ToLowerInvariant()
+        var keywords = topic.ToLowerInvariant()
             .Split([' ', ',', '.', ':', ';', '-', '–', '—', '(', ')', '"', '\''], StringSplitOptions.RemoveEmptyEntries)
             .Select(w => w.Trim('\'', '"', '.', ',', ':', ';'))
             .Where(w => w.Length > 3 && !Stopwords.Contains(w, StringComparer.Ordinal))
             .Distinct(StringComparer.Ordinal)
             .ToList();
+
+        // The star's full name as ONE multi-word phrase (Fix 2 of the
+        // SEO point): "selena gomez", not just "selena" / "gomez", so
+        // tag/description coverage checks match the name people search
+        // for. Ranked star first; otherwise the topic's leading
+        // capitalised name phrase ("Greta Thunberg ..."). The single
+        // words stay too — a title/tag carrying only "selena" still
+        // counts as covering the topic.
+        var starPhrase = StarRanking.TryMatchStar(topic)?.Star.Name.ToLowerInvariant()
+            ?? LeadingCapitalizedNamePhrase(topic);
+        if (!string.IsNullOrWhiteSpace(starPhrase) && starPhrase.Contains(' ')
+            && !keywords.Contains(starPhrase, StringComparer.Ordinal))
+            keywords.Add(starPhrase);
+        return keywords;
+    }
+
+    // Leading run of capitalised words in the topic ("Selena Gomez's
+    // $1.2M Case ..." -> "selena gomez"). A leading question word
+    // ("Why Selena Gomez ...") is skipped. Returns null unless the run
+    // is at least two words — a single capitalised word adds nothing
+    // over the single-word keywords above.
+    private static string? LeadingCapitalizedNamePhrase(string topic)
+    {
+        var words = Regex.Matches(topic, @"[\p{L}][\p{L}\p{N}]*")
+            .Select(m => m.Value)
+            .TakeWhile(w => char.IsUpper(w[0]))
+            .ToList();
+        if (words.Count > 0 && (words[0].Equals("Why", StringComparison.Ordinal)
+            || words[0].Equals("How", StringComparison.Ordinal)
+            || words[0].Equals("What", StringComparison.Ordinal)
+            || words[0].Equals("When", StringComparison.Ordinal)))
+            words.RemoveAt(0);
+        if (words.Count < 2) return null;
+        return string.Join(" ", words).ToLowerInvariant();
+    }
+
+    // A hashtag carries a topic word when its body (without '#',
+    // underscores/spaces stripped, lowercased) contains any topic
+    // keyword with its spaces stripped — so #SelenaGomez matches the
+    // phrase "selena gomez" and #RussianShips matches "russian".
+    internal static bool HashtagCarriesTopicWord(string hashtag, List<string> topicKeywords)
+    {
+        var body = hashtag.TrimStart('#').Replace("_", "").Replace(" ", "").ToLowerInvariant();
+        if (body.Length == 0) return false;
+        return topicKeywords.Any(k =>
+            body.Contains(k.Replace(" ", ""), StringComparison.Ordinal));
     }
 
     private static string NormalizeNarration(string? narration)
@@ -1638,7 +1878,138 @@ internal static class QualityGate
     // duplicate art across scenes. Skips data-visual scenes (Remotion
     // draws them, no image) and context scenes (stock clip, not art).
     // Returns findings; the caller throws on errors.
-    internal static List<QualityFinding> CheckImagesBatch(string jobDir, VideoScript script)
+    // ------------------------------------------------------------------
+    // Named-person art-source gate (Kylie 2026-12-02).
+    // ------------------------------------------------------------------
+    // Several Kylie scenes show the WRONG people — FLUX illustrations
+    // of generic people and Pexels stock photos of random strangers —
+    // for scenes whose narration names a specific star (Kylie, Timothee
+    // Chalamet, Kendall). Nothing checked that: the art pool records
+    // where each scene's art came from (Scene.ArtSource) but no gate
+    // ever compared it to who the scene is about. The gate: for every
+    // scene whose narration names a specific person, the ArtSource must
+    // be a VERIFIED photo of that person (VerifiedPhotoArtSources).
+    // Anything else (FLUX / illustration, Pexels stock, OVH filler,
+    // unknown, missing) is an ERROR. Fail-closed: an unknown or missing
+    // ArtSource on a named-person scene errors, it never passes silently.
+    //
+    // Which scenes "name a person": the narration is matched against
+    // (a) title persons — 2-word Tags whose normalised form appears in
+    // the normalised Title (full / first / last name), and (b) the
+    // ranked stars from StarRanking.Ordered (full / first / alias match
+    // — NO last-name matching, so "Brown" or "Swift" never
+    // false-positive on a common word). "visual" scenes (charts/tables)
+    // are exempt — they depict no person. Normalisation reuses
+    // StarRanking.Normalise (lowercase, diacritics stripped,
+    // punctuation to spaces) and matching is on word boundaries, so
+    // "Lisa" never matches "Elisa" and "Drake" never matches "Drakes".
+    //
+    // KNOWN LIMITS: a scene that names only an unranked, non-title
+    // person (e.g. Kylie's scene 1 names "Pauline", Timothee's sister,
+    // by first name only; scene 9 names "Michael Rubin", who is neither
+    // ranked nor a title person) is NOT caught, and neither is a scene
+    // that refers to a person by pronoun only ("He said..."). The gate
+    // is a floor, not a proof of identity — a Commons photo of the WRONG
+    // star would still need the human eye (the Commons leg's subject
+    // check). The Python mirror (production/finish-chunks.py
+    // check_named_person_art) enforces the same rule at finish time as
+    // a backstop for jobs prepped before this gate existed; keep both in
+    // sync (same match rules, same verified set, same blocklist).
+
+    // 2-word Tags whose normalised form appears in the normalised Title.
+    // Returns (full, first, last) normalised tuples.
+    internal static List<(string Full, string First, string Last)> TitlePersons(VideoScript script)
+    {
+        var persons = new List<(string, string, string)>();
+        var title = StarRanking.Normalise(script.Title ?? "");
+        foreach (var tag in script.Tags ?? [])
+        {
+            var norm = StarRanking.Normalise(tag);
+            var parts = norm.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length != 2 || norm.Length == 0) continue;
+            if (title.Contains(norm, StringComparison.Ordinal))
+                persons.Add((norm, parts[0], parts[1]));
+        }
+        return persons;
+    }
+
+    // Which persons does this narration name? Returns the normalised
+    // full names, in match order (title persons first, then ranked
+    // stars). Matching is on word boundaries in the normalised text:
+    // full name, first name, and (title persons only, and only when the
+    // surname is not a common word) last name; ranked stars also match
+    // on any listed alias. No last-name matching for ranked stars.
+    internal static List<string> PersonsNamedIn(
+        string? narration,
+        List<(string Full, string First, string Last)> titlePersons)
+    {
+        var named = new List<string>();
+        var text = StarRanking.Normalise(narration ?? "");
+        if (text.Length == 0) return named;
+        var padded = " " + text + " ";
+        foreach (var (full, first, last) in titlePersons)
+        {
+            if (padded.Contains(" " + full + " ", StringComparison.Ordinal)
+                || padded.Contains(" " + first + " ", StringComparison.Ordinal)
+                || (!CommonWordSurnames.Contains(last)
+                    && padded.Contains(" " + last + " ", StringComparison.Ordinal)))
+                named.Add(full);
+        }
+        foreach (var star in StarRanking.Ordered)
+        {
+            var full = StarRanking.Normalise(star.Name);
+            var first = full.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+            if (padded.Contains(" " + full + " ", StringComparison.Ordinal)
+                || (first.Length > 0 && padded.Contains(" " + first + " ", StringComparison.Ordinal)))
+            {
+                named.Add(full);
+                continue;
+            }
+            foreach (var alias in star.Aliases)
+            {
+                var normAlias = StarRanking.Normalise(alias);
+                if (normAlias.Length > 0 && padded.Contains(" " + normAlias + " ", StringComparison.Ordinal))
+                {
+                    named.Add(full);
+                    break;
+                }
+            }
+        }
+        return named;
+    }
+
+    // The named-person art-source gate itself. For each scene whose
+    // narration names a specific person, the ArtSource must be a
+    // verified photo of that person (VerifiedPhotoArtSources). Returns
+    // one Error finding per violating scene, in scene order. "visual"
+    // scenes are exempt — they depict no person. Pure: reads only the
+    // script.
+    internal static List<QualityFinding> CheckNamedPersonArt(VideoScript script)
+    {
+        const string gate = "images";
+        var findings = new List<QualityFinding>();
+        var titlePersons = TitlePersons(script);
+        var story = script.Scenes ?? [];
+        for (var i = 0; i < story.Count; i++)
+        {
+            var scene = story[i];
+            if (scene.SceneKind == "visual") continue;
+            var named = PersonsNamedIn(scene.Narration, titlePersons);
+            if (named.Count == 0) continue;
+            var source = scene.ArtSource ?? "";
+            if (VerifiedPhotoArtSources.Contains(source)) continue;
+            var person = named[0];
+            var why = source.Length > 0
+                ? $"art came from {source}, not a verified photo of {person}"
+                : $"art source is missing/unknown — cannot verify it is a photo of {person}";
+            findings.Add(new(gate, "named-person-art-source", QualitySeverity.Error,
+                $"Scene {i} names {person} but {why}; replace with a verified photo of {person} (Wikimedia Commons / manual) before rendering.",
+                $"scene{i}"));
+        }
+        return findings;
+    }
+
+    internal static List<QualityFinding> CheckImagesBatch(string jobDir, VideoScript script, RelevanceOptions? relevance = null)
     {
         var findings = new List<QualityFinding>();
         const string gate = "images";
@@ -1798,7 +2169,300 @@ internal static class QualityGate
                     $"scene{i}"));
         }
 
+        // (6) Named-person art source (Kylie 2026-12-02): a scene whose
+        // narration names a specific person must show a VERIFIED photo
+        // of that person (Wikimedia Commons / manual). FLUX, Pexels
+        // stock and OVH art for a named-person scene is wrong-person art
+        // and errors — the Kylie cut shipped 18 such scenes and passed
+        // every earlier gate. The Python finish check
+        // (finish-chunks.py check_named_person_art) is the backstop for
+        // jobs prepped before this gate existed. Note: --repair-images
+        // alone cannot fix these — the pool has no verified-photo path
+        // for unranked persons, so the operator must hand-place a real
+        // photo (ArtSource "manual") or extend the Commons leg.
+        findings.AddRange(CheckNamedPersonArt(script));
+
+        // (7) Image relevance (Rishi 2026-12-02): every scene's image
+        // must be relevant to its narration and at least meet the
+        // storyline. The judge is Gemini vision (see CheckImageRelevance
+        // for the approach, calibration, and thresholds). The Python
+        // finish check (finish-chunks.py check_image_relevance) is the
+        // backstop for jobs prepped before this gate existed.
+        findings.AddRange(CheckImageRelevance(jobDir, script, relevance));
+
         return findings;
+    }
+
+    // (7) Image relevance (Rishi 2026-12-02): every scene's image must
+    // be relevant to its narration and at least meet the video's
+    // storyline. The only relevance check before this was
+    // stock-subject-mismatch (step 5): a fixed list of ~20 sports,
+    // Pexels context scenes only, Warning only, never looking at the
+    // image itself. It could not catch the Kylie defects — a FLUX
+    // illustration of a generic couple, a stock photo of random
+    // strangers, a phone close-up for a scene about sitting in traffic.
+    //
+    // Approach (evaluated 2026-12-02):
+    // - Local CLIP (ONNX, ViT-B/32 quantized) was SPIKED and REJECTED:
+    //   on the Kylie frames the irrelevant images scored HIGHER than
+    //   the good ones (similarity 0.226-0.258 for the bad frames vs
+    //   0.199-0.231 for the good ones). CLIP measures generic concept
+    //   overlap, not whether the image shows the specific people or
+    //   situation. No threshold separates them.
+    // - Cloudflare Workers AI vision was REJECTED: LLaVA-1.5-7B was
+    //   deprecated 2026-11-20 (HTTP 410); the replacement (Moondream)
+    //   is token-priced, and the 10,000-neuron/day budget is already
+    //   oversubscribed by FLUX.
+    // - Gemini vision (gemini-3.1-flash-lite) was CHOSEN: a VLM judge
+    //   that reasons about the specific content. gemini-3.6-flash was
+    //   REJECTED: 20 requests/day free quota + frequent 503 overload.
+    //   The judge retries transient 429/503 with backoff inside
+    //   gemini_image.py, and the gate paces calls 6s apart.
+    //
+    // Calibration (live Gemini calls, 2026-12-02, frames in
+    // ~/workspace/tmp/kylie-review-frames/, narrations from
+    // job-20261202-001629/script.json). PASS = relevant, FLAG = wrong:
+    //   short-t0/t5 (scene 0, Kylie+Kendall photo)  PASS score 75
+    //   long-t0 (scene 0, Kylie+Kendall, 16:9)      PASS score 65
+    //   short-t15/long-t15 (scene 1, generic couple) FLAG score 10
+    //   short-t30/long-t30 (scene 2, random strangers) FLAG score 10
+    //   short-t45 (scene 4, phone close-up)          FLAG score 10
+    //   short-t60/long-t60 (scene 5, not Kylie)      FLAG score 10
+    // 10/10 correct. Good images score 65-75, bad ones all score 10:
+    //   score < 40       -> Error   (clear mismatch; blocks prep)
+    //   40 <= score < 60 -> Warning (borderline; logged, does not block)
+    //   score >= 60      -> pass
+    //
+    // Cost: ~3-5s per judge call + 6s pacing, ~9-11s per uncached
+    // scene, ~9 min for a fresh 57-scene video (one-time). Verdicts
+    // are cached in <jobDir>/relevance-cache.json keyed by image +
+    // narration + story hashes — the SAME file and schema as the
+    // Python finish check (finish-chunks.py), so the finish backstop
+    // reuses prep verdicts and only re-judges changed scenes. ~57
+    // Gemini requests per video, ~11% of the 500/day free tier (shared
+    // with the script leg's handful of calls). When the judge API is
+    // unavailable after retries, the check WARNs (fail-open) and
+    // continues — a video must not stall on an infrastructure failure.
+    // NOTE: this step shells out to the live Gemini judge for uncached
+    // scenes. Tests must pass a fake Judge (and a temp CachePath) in
+    // RelevanceOptions — never call CheckImagesBatch on a fixture job
+    // dir with the live judge, or it will burn quota and write a cache
+    // file into the fixture.
+    internal static List<QualityFinding> CheckImageRelevance(
+        string jobDir, VideoScript script, RelevanceOptions? options = null)
+    {
+        const string gate = "images";
+        var findings = new List<QualityFinding>();
+        var opts = options ?? new RelevanceOptions();
+        var story = script.Title ?? "";
+        var cachePath = opts.CachePath ?? Path.Combine(jobDir, "relevance-cache.json");
+        var cache = LoadRelevanceCache(cachePath);
+        var dirty = false;
+        var judged = 0;
+        var storyScenes = script.Scenes ?? [];
+
+        for (var i = 0; i < storyScenes.Count; i++)
+        {
+            var scene = storyScenes[i];
+            var label = $"scene{i}";
+            var narration = scene.Narration ?? "";
+            var (visual, tempPath, skip) = ResolveRelevanceVisual(scene, jobDir);
+            if (skip is not null)
+                continue;
+            string? tempToDelete = tempPath;
+            try
+            {
+                var imageSha = Sha256File(visual!);
+                var textSha = Sha256Text(narration + "\n" + story);
+                RelevanceVerdict? verdict = null;
+                if (cache.TryGetValue(i.ToString(), out var entry)
+                    && entry.ImageSha == imageSha && entry.TextSha == textSha)
+                {
+                    verdict = new RelevanceVerdict(entry.Score, entry.Relevant, entry.Reason);
+                }
+                else
+                {
+                    // Pace live API calls only — an injected (fake) judge
+                    // needs no pacing, and sleeping 6s per scene would
+                    // stall a 57-scene batch by ~6 min per CheckImagesBatch
+                    // call (56 sleeps), which the suite hits repeatedly.
+                    if (judged > 0 && opts.Judge is null)
+                        Thread.Sleep(6000);
+                    verdict = opts.Judge is not null
+                        ? opts.Judge(visual!, narration, story)
+                        : JudgeImageRelevance(visual!, narration, story,
+                            opts.GeminiHelperPath ?? "/home/hatch/workspace/custom-connectors/custom.gemini/bin/gemini_image.py",
+                            opts.JudgeModel);
+                    judged++;
+                    if (verdict is not null)
+                    {
+                        cache[i.ToString()] = new RelevanceCacheEntry(
+                            imageSha, textSha, verdict.Score, verdict.Relevant,
+                            verdict.Reason, opts.JudgeModel);
+                        dirty = true;
+                    }
+                }
+                if (verdict is null)
+                {
+                    findings.Add(new(gate, "image-relevance-unavailable", QualitySeverity.Warning,
+                        $"Scene {i} relevance could not be judged (judge unavailable) — the image was not verified against the scene; check it by eye before upload.",
+                        label));
+                    continue;
+                }
+                if (verdict.Score >= 60)
+                    continue;
+                var severity = verdict.Score < 40 ? QualitySeverity.Error : QualitySeverity.Warning;
+                var verb = severity == QualitySeverity.Error ? "does not illustrate" : "only loosely matches";
+                findings.Add(new(gate, "image-relevance", severity,
+                    $"Scene {i} image {verb} the scene (relevance score {verdict.Score}/100): {verdict.Reason} — replace it with an image that shows what the narration describes, or that at least meets the storyline.",
+                    label));
+            }
+            finally
+            {
+                if (tempToDelete is not null)
+                {
+                    try { File.Delete(tempToDelete); } catch { }
+                }
+            }
+        }
+        if (dirty)
+            SaveRelevanceCache(cachePath, cache);
+        return findings;
+    }
+
+    // One cache entry per scene, keyed by scene index. The schema is
+    // shared with the Python finish check (finish-chunks.py) — the
+    // keys are camelCase on both sides, and the text hash input is
+    // narration + "\n" + story title, UTF-8, lowercase hex.
+    internal sealed record RelevanceCacheEntry(
+        string ImageSha, string TextSha, int Score, bool Relevant, string Reason, string Model);
+
+    internal sealed record RelevanceCacheFile(
+        int Version, string Model, Dictionary<string, RelevanceCacheEntry> Entries);
+
+    internal static Dictionary<string, RelevanceCacheEntry> LoadRelevanceCache(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return [];
+            var json = File.ReadAllText(path);
+            var options = new JsonSerializerOptions
+            {
+                PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+                PropertyNameCaseInsensitive = true,
+            };
+            var file = JsonSerializer.Deserialize<RelevanceCacheFile>(json, options);
+            if (file is null || file.Version != 1 || file.Entries is null) return [];
+            return file.Entries;
+        }
+        catch
+        {
+            // A corrupt cache is re-judged, never trusted.
+            return [];
+        }
+    }
+
+    internal static void SaveRelevanceCache(string path, Dictionary<string, RelevanceCacheEntry> entries)
+    {
+        try
+        {
+            var options = new JsonSerializerOptions
+            {
+                PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+                WriteIndented = true,
+            };
+            var file = new RelevanceCacheFile(1, "gemini-3.1-flash-lite", entries);
+            File.WriteAllText(path, JsonSerializer.Serialize(file, options));
+        }
+        catch
+        {
+            // A cache write failure must not fail the gate — the worst
+            // case is re-judging on the next run.
+        }
+    }
+
+    internal static string Sha256File(string path)
+    {
+        var bytes = File.ReadAllBytes(path);
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
+    }
+
+    internal static string Sha256Text(string text)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes(text);
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
+    }
+
+    // The image file to judge for one scene. Returns (path, tempPath,
+    // skipReason). tempPath is a mid-frame temp file the caller must
+    // delete; null for art files. skipReason is set when the scene has
+    // no image to judge (visual scenes, missing art) — the caller
+    // skips it silently; the image-exists check flags missing art.
+    internal static (string? Path, string? TempPath, string? SkipReason) ResolveRelevanceVisual(Scene scene, string jobDir)
+    {
+        var kind = scene.SceneKind ?? "";
+        if (kind == "visual") return (null, null, "visual");
+        if (kind == "context")
+        {
+            if (!string.IsNullOrWhiteSpace(scene.ClipPath))
+            {
+                var clipFull = Path.IsPathRooted(scene.ClipPath)
+                    ? scene.ClipPath : Path.Combine(jobDir, scene.ClipPath);
+                if (!File.Exists(clipFull)) return (null, null, "clip missing");
+                var (midPath, failure) = ExtractClipMidFrame(clipFull);
+                if (midPath is not null) return (midPath, midPath, null);
+                return (null, null, $"clip mid-frame unavailable ({failure})");
+            }
+            if (!string.IsNullOrWhiteSpace(scene.ImagePath))
+            {
+                var imgFull = Path.IsPathRooted(scene.ImagePath)
+                    ? scene.ImagePath : Path.Combine(jobDir, scene.ImagePath);
+                if (File.Exists(imgFull)) return (imgFull, null, null);
+                return (null, null, "image missing");
+            }
+            return (null, null, "no clip or image");
+        }
+        var art = scene.LandscapeImagePath ?? scene.ImagePath;
+        if (string.IsNullOrWhiteSpace(art)) return (null, null, "no art path");
+        var full = Path.IsPathRooted(art) ? art : Path.Combine(jobDir, art);
+        if (!File.Exists(full)) return (null, null, "art missing");
+        return (full, null, null);
+    }
+
+    // One call to the Gemini judge helper. Returns null when the judge
+    // is unavailable (non-zero exit, timeout, unparseable output) — the
+    // caller warns (fail-open) instead of erroring. The helper retries
+    // transient 429/503 internally with backoff.
+    internal static RelevanceVerdict? JudgeImageRelevance(
+        string imagePath, string narration, string story, string helperPath, string model)
+    {
+        try
+        {
+            var result = RunProcessSync("python3",
+            [
+                helperPath, "judge",
+                "--image", imagePath,
+                "--scene", narration,
+                "--story", story,
+                "--model", model,
+            ], timeoutSeconds: 300);
+            if (result.ExitCode != 0) return null;
+            using var doc = JsonDocument.Parse(result.Stdout);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("score", out var scoreEl) ||
+                !scoreEl.TryGetInt32(out var score))
+                return null;
+            var relevant = root.TryGetProperty("relevant", out var relEl) &&
+                relEl.ValueKind == JsonValueKind.True;
+            var reason = root.TryGetProperty("reason", out var reasonEl) &&
+                reasonEl.ValueKind == JsonValueKind.String
+                ? reasonEl.GetString() ?? "" : "";
+            return new RelevanceVerdict(score, relevant, reason);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     // Pairwise near-duplicate check over a job's resolved visuals.

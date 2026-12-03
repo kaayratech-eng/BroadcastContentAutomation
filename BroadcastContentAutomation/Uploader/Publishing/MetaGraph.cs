@@ -31,6 +31,54 @@ static class MetaGraph
         return await ReadAsync(resp, ct);
     }
 
+    // Fix #6 (b) Meta AI disclosure: every Instagram container (Reel or
+    // Story) carries is_ai_generated=true, so Meta applies the AI info
+    // label. Meta added the field to the Content Publishing API on 2026-06-22
+    // ("set is_ai_generated to true when creating a media container"); it
+    // applies to all Graph versions, and was verified live on v21.0 on
+    // 2026-11-28 (container creation accepted the field, nothing published).
+    // The channel's videos need it: photorealistic FLUX stills plus a
+    // realistic AI voiceover. Stories take no caption and no share_to_feed.
+    //
+    // coverUrl is the designed vertical thumb's PUBLIC URL (Fix 6, Rishi
+    // 2026-12-01): when the caller has one (the uploader hosts the thumb
+    // on R2), the Reel's cover is that image; otherwise the container pins
+    // the cover to frame 0 (thumb_offset=0) instead of relying on the
+    // default. The two are alternative cover mechanisms, so cover_url
+    // REPLACES the offset rather than stacking on it. STORIES take neither.
+    public static List<KeyValuePair<string, string>> InstagramContainerFields(
+        string mediaType, string? caption, bool? shareToFeed, string accessToken, string? coverUrl = null)
+    {
+        var fields = new List<KeyValuePair<string, string>>
+        {
+            new("media_type", mediaType),
+            new("upload_type", "resumable"),
+            new("is_ai_generated", "true"),
+        };
+        // Star-thumbnail rule (Rishi 2026-11-28): the Reel's cover must be
+        // the clean star photo. The Short's frame 0 IS that photo (the
+        // start-frame rule guarantees it), so pin the cover to frame 0
+        // explicitly instead of relying on the default. cover_url would
+        // also work but needs a PUBLIC image URL — the uploader has one
+        // only when R2 is configured (InstagramPublisher uploads the
+        // designed thumb there); without R2, thumb_offset needs no
+        // hosting. (STORIES take no thumb_offset; their cover is the
+        // video's first frame too.)
+        if (string.Equals(mediaType, "REELS", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!string.IsNullOrWhiteSpace(coverUrl))
+                fields.Add(new("cover_url", coverUrl));
+            else
+                fields.Add(new("thumb_offset", "0"));
+        }
+        if (caption is not null)
+            fields.Add(new("caption", caption));
+        if (shareToFeed is not null)
+            fields.Add(new("share_to_feed", shareToFeed.Value ? "true" : "false"));
+        fields.Add(new("access_token", accessToken));
+        return fields;
+    }
+
     public static async Task<JsonDocument> GetAsync(HttpClient http, string url, CancellationToken ct)
     {
         var resp = await http.GetAsync(url, ct);

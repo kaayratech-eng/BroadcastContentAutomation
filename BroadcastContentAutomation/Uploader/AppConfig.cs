@@ -77,6 +77,15 @@ public record AppConfig
             if (platforms.TikTok.Enabled && string.IsNullOrWhiteSpace(platforms.TikTok.TokenStorePath))
                 throw new InvalidOperationException(
                     $"appsettings.json: Channels.{name}.TikTok.TokenStorePath is empty; fix appsettings.json and re-run");
+            if (platforms.Threads.Enabled)
+            {
+                if (string.IsNullOrWhiteSpace(platforms.Threads.ThreadsUserId))
+                    throw new InvalidOperationException(
+                        $"appsettings.json: Channels.{name}.Threads.ThreadsUserId is empty; fix appsettings.json and re-run");
+                if (string.IsNullOrWhiteSpace(platforms.Threads.AccessToken))
+                    throw new InvalidOperationException(
+                        $"appsettings.json: Channels.{name}.Threads.AccessToken is empty; fix appsettings.json and re-run");
+            }
         }
     }
 }
@@ -87,6 +96,8 @@ public record PlatformsConfig
     public InstagramConfig Instagram { get; init; } = new();
     public FacebookConfig Facebook { get; init; } = new();
     public TikTokConfig TikTok { get; init; } = new();
+    public ThreadsConfig Threads { get; init; } = new();
+    public R2Config R2 { get; init; } = new();
 }
 
 public record YouTubeConfig
@@ -150,6 +161,60 @@ public record TikTokConfig
     public bool DisableDuet { get; init; } = true;
     public bool DisableStitch { get; init; } = true;
 
+    public int MaxUploadsPerRun { get; init; } = 5;
+    public int ProcessingTimeoutSeconds { get; init; } = 600;
+}
+
+// Cloudflare R2 stable hosting for Threads (Rishi 2026-11-29: R2 free
+// tier under his existing Cloudflare account).
+//
+// Threads fetches the video server-side from a public video_url, and the
+// Instagram Reel media_url / Facebook video source are SIGNED CDN links
+// that expire mid-processing — Threads fails in ~5–9s on every attempt.
+// R2 gives a stable, unsigned public URL (https://pub-xxxx.r2.dev/<key>).
+// The uploader uploads each Short to R2 before creating the Threads
+// container and deletes the object after the post succeeds.
+//
+// The R2 API token is an S3-compatible access key + secret (created in
+// the Cloudflare dashboard: R2 -> Manage R2 API Tokens). The secret is
+// NEVER logged and lives only in this config (local-only, never pushed
+// to GitHub). Enabled=false (or any field empty) means "not configured":
+// the Threads publisher falls back to the Instagram/Facebook signed URL
+// and logs that R2 is not configured — it never crashes on a missing
+// bucket/token, because the token arrives later from Rishi.
+public record R2Config
+{
+    public bool Enabled { get; init; }
+    public string AccountId { get; init; } = "";
+    public string BucketName { get; init; } = "";
+    public string PublicUrlBase { get; init; } = "";
+    public string AccessKeyId { get; init; } = "";
+    public string SecretAccessKey { get; init; } = "";
+    public int UploadTimeoutSeconds { get; init; } = 300;
+}
+
+// Threads (Rishi 2026-11-28, "why are we not posting on threads").
+//
+// The Threads API (graph.threads.net) is a separate Meta surface from the
+// Instagram/Facebook Graph API: its own host, its own token (a Threads user
+// token — long-lived, 60 days, refreshed via th_refresh_token; a Facebook
+// Page token does NOT work here), and its own scopes (threads_basic,
+// threads_content_publish, threads_manage_replies for the bridge-comment
+// reply). The account is @spotlightnowofficial, Threads user id
+// 17841409378115257.
+//
+// Video publishing is a two-step container flow (POST /{user-id}/threads
+// then POST /{user-id}/threads_publish) — but unlike Instagram there is NO
+// binary upload: the container takes a PUBLIC video_url, which Threads
+// fetches server-side. The uploader reuses the Instagram Reel's media_url
+// (Facebook video source as fallback), so Threads publishes after Instagram
+// in the same run; without a live Reel/video it defers to a later run.
+public record ThreadsConfig
+{
+    public bool Enabled { get; init; }
+    public string ThreadsUserId { get; init; } = "";
+    public string AccessToken { get; init; } = "";
+    public string ApiVersion { get; init; } = "v1.0";
     public int MaxUploadsPerRun { get; init; } = 5;
     public int ProcessingTimeoutSeconds { get; init; } = 600;
 }

@@ -11,8 +11,9 @@ public static class Platforms
     public const string TikTok = "tiktok";
     public const string InstagramStory = "instagram_story";
     public const string FacebookStory = "facebook_story";
+    public const string Threads = "threads";
 
-    public static readonly string[] All = [YouTube, Instagram, Facebook, TikTok, InstagramStory, FacebookStory];
+    public static readonly string[] All = [YouTube, Instagram, Facebook, TikTok, InstagramStory, FacebookStory, Threads];
 }
 
 public enum PublishStatus
@@ -83,19 +84,57 @@ public sealed class Sidecar
     // run while it is still in the watch dir.
     public bool PinnedCommentPosted { get; set; } = false;
 
-    // 2nd-Short rule (Rishi 2026-11-27, replacing the fix-#5 tail cut):
-    // the second Short is a different moment with its own title/thumbnail
-    // and is posted ~12h after the main Short goes live, never the same
-    // day. Earliest instant the uploader may publish this asset. Null =
-    // no hold — every old sidecar and every long-form / main-Short sidecar
-    // has null, so only a 2nd-Short sidecar ever carries a value. The
-    // finish step writes a provisional hold, finish time + 12h
-    // (ShortRules.SecondShortHoldUntilFromFinish); when the main Short goes
-    // live the hold is re-anchored to its publication time + 12h
-    // (ShortRules.SecondShortHoldUntil) — the 12h is measured from the main
-    // Short going live, not from the finish (cadence, Rishi 2026-11-27
-    // 18:19 EST: upload something every 12h).
-    public DateTimeOffset? PublishAfterUtc { get; set; }
+    // Bridge comment on Instagram / Facebook (Rishi 2026-11-28, "comment
+    // on every video on all platforms"): the same "Full story here →"
+    // text as YouTube, posted via the Graph API. One flag per platform,
+    // set only after a successful POST, so a later run never posts a
+    // duplicate. False on every old sidecar — a Short published before
+    // this flag gets its comment on the next reconciling run while it is
+    // still in the watch dir (no backfill of moved-to-done videos without
+    // Rishi's call).
+    public bool BridgeCommentPostedInstagram { get; set; } = false;
+    public bool BridgeCommentPostedFacebook { get; set; } = false;
+
+    // Facebook video thumbnail (star-thumbnail rule, Rishi 2026-11-28):
+    // true once the Short's frame-0 star photo has been uploaded as the
+    // video's preferred thumbnail via POST /{video-id}/thumbnails.
+    // False on every old sidecar — a Short published before this flag gets
+    // its thumbnail on the next reconciling run while it is still in the
+    // watch dir (no backfill of moved-to-done videos without Rishi's call).
+    public bool ThumbnailSetFacebook { get; set; } = false;
+
+    // YouTube Short thumbnail (Fix 2, Rishi 2026-12-01, "Fix all six" —
+    // closes the Rock gap). Mirrors ThumbnailSetFacebook: true once the
+    // Short's thumbnail has been set via thumbnails.set, and ONLY then —
+    // so a Short whose thumbnail was missed (PublishAsync's early return
+    // on an already-live ExistingId skips the thumbnail step entirely,
+    // and a publish-time thumbnails.set failure leaves it unset) gets it
+    // healed on a later reconciler run while the video is still in the
+    // watch dir. False on every old sidecar (the field did not exist),
+    // which is exactly right — a Short published before this flag gets
+    // its thumbnail on the next reconciling run.
+    public bool ThumbnailSetYouTube { get; set; } = false;
+
+    // Facebook AI label (Rishi 2026-11-29, "build the automatic Facebook
+    // AI label"): true once the published Page video has been marked
+    // AI-generated via the Graph API v27.0 post-edit (POST /{video-id}
+    // with is_ai_generated=true). Set only after a successful edit, so a
+    // later run never re-sets it. False on every old sidecar — a video
+    // published before this flag gets its label on the next reconciling
+    // run while it is still in the watch dir (no backfill of moved-to-done
+    // videos without Rishi's call). Applies to every trendlinenow Facebook
+    // video (long-form too), not just vertical Shorts.
+    public bool AiLabelSetFacebook { get; set; } = false;
+
+    // Bridge comment on Threads (Rishi 2026-11-28, "why are we not posting
+    // on threads"): the same "Full story here →" text, posted as a REPLY
+    // to the Threads post (POST /{user-id}/threads with media_type=TEXT +
+    // reply_to_id, then threads_publish). Set only after a successful
+    // reply, so a later run never posts a duplicate. False on every old
+    // sidecar — a Short published before this flag gets its reply on the
+    // next reconciling run while it is still in the watch dir (no backfill
+    // of moved-to-done videos without Rishi's call).
+    public bool BridgeCommentPostedThreads { get; set; } = false;
 
     // Optional per-platform caption override. Absent means "derive from Description".
     public Dictionary<string, string> CaptionOverrides { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -107,6 +146,25 @@ public sealed class Sidecar
     public List<string>? TitleVariants { get; set; }
     public string? HookText { get; set; }
     public string? CommentPrompt { get; set; }
+
+    // Fix #7 (Rishi 2026-11-28, title formula + pick rule): the winner's
+    // formula type ("stakes" | "why-fact" | "stat-led", see
+    // Shared/TitleFormula) and which stored variant went where — indexes
+    // into TitleVariants. Recorded at prep/assemble time so a future
+    // native Test & Compare can reuse the stored variants, and so the
+    // analytics pattern log can compare formula types across videos.
+    // All null on sidecars written before this fix; null-ignored, so old
+    // sidecars still load.
+    public string? TitleFormulaType { get; set; }
+    public int? LongFormTitleVariantIndex { get; set; }
+    public int? ShortTitleVariantIndex { get; set; }
+
+    // Short-first (playbook #3, Rishi 2026-11-28): this sidecar is a
+    // breaking-news Short with no long-form (yet) — the Short takes the
+    // title-pick winner and the "full story coming today" end card, and
+    // its prep never consumed the daily long-form slot. Null on every
+    // other sidecar; null-ignored, so old sidecars still load.
+    public bool? ShortFirst { get; set; }
     public List<string>? Chapters { get; set; }
     public string? PlaylistId { get; set; }
     public string? ThumbnailPath { get; set; }

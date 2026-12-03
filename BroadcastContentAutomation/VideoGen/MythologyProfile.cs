@@ -1,7 +1,7 @@
 // "Chronicle & Chaos" - an adult-directed (18-34) animated mythology, history and folklore
 // storytelling channel. Deliberately NOT "Made for Kids": no cute mascot energy, no
-// sing-along choruses, no nursery-rhyme cadence. Runs alongside GiggleGardenProfile, which
-// stays untouched - see ContentProfileRegistry for how --profile picks one.
+// sing-along choruses, no nursery-rhyme cadence. Runs alongside TrendlineNowProfile —
+// see ContentProfileRegistry for how --profile picks one.
 static class MythologyProfile
 {
     public static readonly ContentProfile Value = new()
@@ -121,7 +121,7 @@ static class MythologyProfile
             // more cinematic "documentary narrator" read matching this channel's biggest comps
             // (The Why Files, The Infographics Show, both male-narrated), and because the style
             // list is what per-scene mood modulation will need. Only "en" is populated - this
-            // channel is US/UK-weighted English, unlike GiggleGarden's hi/pa reach.
+            // channel is US/UK-weighted English only.
             ["en"] = ("en-US", "en-US-DavisNeural", null),
         },
 
@@ -150,17 +150,14 @@ static class MythologyProfile
             "lighting, period-appropriate clothing and architecture - not cute, not cartoon, not " +
             "flat-color-thick-outline.",
 
-        // Empty on purpose, unlike GiggleGarden's pool: GiggleGarden's mascot is interchangeable
-        // (any cute animal works for any garden story), so a stable-hash pool pick that ignores
-        // the video's topic is fine. Here the character IS the myth's actual protagonist - a
+        // Empty on purpose: here the character IS the myth's actual protagonist - a
         // video about Anubis cannot be illustrated with whatever figure a hash pick happened to
         // land on for a different video's story. Every video invents and draws its own figure.
         CharacterPoolPath = "",
 
         // This channel's videos mix drawn character moments with real stock footage/photos
         // of the myth's actual setting (ruins, landscapes, storms, temples) - see
-        // StockFootageClient and tasks/todo.md's Deliverable 6. GiggleGarden leaves this
-        // false and stays fully illustrated.
+        // StockFootageClient and tasks/todo.md's Deliverable 6.
         AllowsContextScenes = true,
         UsesRemotionStills = true,
 
@@ -175,14 +172,14 @@ static class MythologyProfile
         // Was -30.0, tuned against nothing (see the now-fixed bug in
         // VideoAssembler.AssembleWithRemotionAsync where this value was declared but never
         // actually read - the Remotion mix used a flat 0.15 linear multiplier regardless).
-        // Lowered to -34.0, closer to GiggleGarden's -36.0, in direct response to a "the
+        // Lowered to -34.0 in direct response to a "the
         // background music is loud" report on real rendered output. Still a placeholder to
         // check by ear against more videos, not a final measurement.
         BackgroundMusicLufs = -34.0,
     };
 
-    // Builds all 5 Chronicle & Chaos formats as ContentFormatDef entries, mirroring
-    // GiggleGardenProfile's BuildFormats pattern. Unlike GiggleGarden, DefaultMusicMood is
+    // Builds all 5 Chronicle & Chaos formats as ContentFormatDef entries, following
+    // the same per-format pattern as the other profiles. DefaultMusicMood is
     // passed explicitly per format rather than derived from isCalm alone, since 4 of these 5
     // formats share IsCalm = false but each still wants its own distinct default mood.
     private static IReadOnlyList<ContentFormatDef> BuildFormats() =>

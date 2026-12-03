@@ -182,11 +182,12 @@ static async Task<int> RunAsync(AppConfig cfg, Logger log)
         kv => (IReadOnlyDictionary<string, IPublisher>)new IPublisher[]
         {
             new YouTubePublisher(kv.Value.YouTube, log),
-            new InstagramPublisher(kv.Value.Instagram, log),
+            new InstagramPublisher(kv.Value.Instagram, kv.Value.R2, log),
             new FacebookPublisher(kv.Value.Facebook, log),
             new TikTokPublisher(kv.Value.TikTok, log),
             new InstagramStoryPublisher(kv.Value.Instagram, log),
             new FacebookStoryPublisher(kv.Value.Facebook, log),
+            new ThreadsPublisher(kv.Value.Threads, kv.Value.Instagram, kv.Value.Facebook, kv.Value.R2, log),
         }.ToDictionary(p => p.Platform, StringComparer.OrdinalIgnoreCase),
         StringComparer.OrdinalIgnoreCase);
 
@@ -198,34 +199,6 @@ static async Task<int> RunAsync(AppConfig cfg, Logger log)
     int Dispatched(string channel, string platform) =>
         dispatchedThisRun.TryGetValue((channel, platform), out var n) ? n : 0;
 
-    // Fix #5: today's YouTube publish count for the second-Short quota
-    // guard, loaded lazily on first need (the analytics log is small, and
-    // most runs have no second Short at all). One row per YouTube publish,
-    // dated by PublishedAt (UTC); see YouTubeShort2QuotaAllows below.
-    List<GiggleGarden.Shared.AnalyticsEntry>? analyticsToday = null;
-    async Task<int> YouTubePublishesTodayAsync()
-    {
-        if (analyticsToday is null)
-        {
-            try
-            {
-                var entries = await GiggleGarden.Shared.AnalyticsLog.LoadAsync(
-                    Path.Combine(cfg.WatchDirectory, "analytics"),
-                    msg => log.Warn(msg));
-                var today = DateTime.UtcNow.Date;
-                analyticsToday = entries.Where(e => e.PublishedAt.UtcDateTime.Date == today).ToList();
-            }
-            catch (Exception ex)
-            {
-                // Fail open: a missing/unreadable analytics log must not
-                // block the second Short — the API's own 403 quotaExceeded
-                // is the backstop, and the run continues.
-                log.Warn($"  [youtube] second-Short quota check: could not read today's analytics rows ({ex.Message}); assuming 0 published today");
-                analyticsToday = [];
-            }
-        }
-        return analyticsToday.Count;
-    }
 
     // Which channel a video belongs to is now the folder it was physically found
     // in (WatchDirectory\<channel>\*.mp4), not sidecar.Channel - in every real
@@ -269,9 +242,7 @@ static async Task<int> RunAsync(AppConfig cfg, Logger log)
         // YouTube id, which only exists once the long-form is published.
         // The vertical cut is rendered (and therefore created) first, so
         // plain creation-time order would upload the Short before its
-        // long-form and the cross-link could never be filled in. Fix #5:
-        // the second Short ("-short2") orders with the Shorts, for the
-        // same reason.
+        // long-form and the cross-link could never be filled in.
         .OrderBy(v => ShortVideo.IsShort(v.Path) ? 1 : 0)
         .ThenBy(v => File.GetCreationTimeUtc(v.Path))
         .ToList();
@@ -324,51 +295,6 @@ static async Task<int> RunAsync(AppConfig cfg, Logger log)
                 continue;
             }
 
-            // Second-Short 12h hold (Rishi 2026-11-27 18:19 EST — cadence:
-            // something every 12h: long-form + main Short together, 2nd
-            // Short 12h later, next story 12h after that). The hold is
-            // anchored off the MAIN Short's live publish time, not the
-            // finish-written PublishAfterUtc — that value is only the
-            // fallback when the main Short's sidecar cannot be found. A
-            // held file is skipped whole — no target is dispatched, nothing
-            // is marked Skipped/Failed, no MaxPerRun slot or YouTube
-            // dispatch count is consumed, and the file stays in the watch
-            // dir so the next run picks it up once the hold has passed. The
-            // long-form and main Short are never held (this branch is
-            // short2-only). Checked here, before the per-target loop, so a
-            // held file costs one log line, not one per target — and the
-            // `continue` skips the whole per-video tail below (including
-            // the no-publish -> failed/ path), so a hold is never mistaken
-            // for a failure. The fix-#5 quota guard below runs after this
-            // check; a held file never reaches it.
-            if (ShortVideo.IsSecondShort(path))
-            {
-                var mainShortSidecar = await FindMainShortSidecarAsync(path, msg => log.Warn(msg));
-                // Re-anchor (rules-agent handoff, Rishi 2026-11-27): when
-                // the main Short IS published, the governing hold is its
-                // live publish time + 12h — not the finish-written
-                // provisional (finish + 12h), which goes stale when the
-                // main Short goes live late. Rewrite the short2 sidecar's
-                // stored PublishAfterUtc to the computed anchor and save
-                // it, but only when it differs — so the sidecar always
-                // shows the governing hold. Runs on the same run as the
-                // hold evaluation, whether the file ends up held or
-                // released.
-                if (ReanchorPublishAfterUtc(sidecar, mainShortSidecar))
-                {
-                    step = "sidecar save";
-                    await SaveSidecarAsync(sidecar, path, log, "re-anchor publish hold", stepTarget);
-                    log.Info($"  [{channel}] re-anchored {Path.GetFileName(path)} publish hold to {sidecar.PublishAfterUtc!.Value.UtcDateTime:yyyy-MM-dd HH:mm:ss} UTC (main Short's publish time + 12h).");
-                }
-                var holdReason = SecondShortHoldReason(mainShortSidecar, sidecar.PublishAfterUtc, DateTimeOffset.UtcNow);
-                if (holdReason is not null)
-                {
-                    log.Info($"  [{channel}] holding {Path.GetFileName(path)}: {holdReason}.");
-                    continue;
-                }
-                if (mainShortSidecar is null)
-                    log.Info($"  [{channel}] no main-Short sidecar found for {Path.GetFileName(path)} — no hold anchor; proceeding (fallback PublishAfterUtc is null or past).");
-            }
 
             foreach (var target in sidecar.OutstandingTargets().ToList())
             {
@@ -395,28 +321,6 @@ static async Task<int> RunAsync(AppConfig cfg, Logger log)
                     continue;
                 }
 
-                // Fix #5 quota guard: the second Short is a bonus dispatch
-                // (~1,700 YouTube units), sent only when the day's headroom
-                // allows it. A skip is a deferral, not a failure: the target
-                // stays outstanding and retries next run, and the other
-                // platforms still publish. The main Short and long-form are
-                // never gated here — only the bonus second Short.
-                if (target.Equals(Platforms.YouTube, StringComparison.OrdinalIgnoreCase)
-                    && ShortVideo.IsSecondShort(path))
-                {
-                    var todayRows = await YouTubePublishesTodayAsync();
-                    var runDispatches = Dispatched(channel, Platforms.YouTube);
-                    if (!YouTubeShort2QuotaAllows(todayRows, runDispatches))
-                    {
-                        var estimated = EstimateYouTubeQuotaUnits(todayRows + runDispatches + 1);
-                        sidecar.PublicationFor(target).Status = PublishStatus.Skipped;
-                        sidecar.PublicationFor(target).Error = $"YouTube daily quota headroom insufficient for the second Short (~{estimated} units with this dispatch, over the 10,000/day quota); deferred to next run";
-                        log.Info($"  [{channel}/youtube] skipping second Short {Path.GetFileName(path)}: YouTube daily quota headroom insufficient (~{estimated} units with this dispatch vs 10,000/day: {todayRows} publish(es) logged today + {runDispatches} dispatch(es) this run); target Skipped, will retry next run; other platforms unaffected");
-                        step = "sidecar save";
-                        await SaveSidecarAsync(sidecar, path, log, "quota-guard skip", target);
-                        continue;
-                    }
-                }
 
                 // Story cut (Rishi 2026-11-26): when the Short runs over
                 // 60s, finish writes a first-60s sibling cut; the
@@ -505,6 +409,72 @@ static async Task<int> RunAsync(AppConfig cfg, Logger log)
                 }
             }
 
+            // Bridge comment on Instagram + Facebook (Rishi 2026-11-28,
+            // "comment on every video on all platforms"): the same "Full
+            // story here →" text as YouTube, posted at publish time and
+            // healed here on later runs while the Short is still in the
+            // watch dir. Best-effort; never fails the video's run. Only
+            // vertical Shorts; long-forms get no bridge comment.
+            if (channel.Equals("trendlinenow", StringComparison.OrdinalIgnoreCase)
+                && sidecar.IsVertical)
+            {
+                step = "bridge-comment reconciliation";
+                try
+                {
+                    if (publishersByPlatform.TryGetValue(Platforms.Instagram, out var igPublisher)
+                        && igPublisher is InstagramPublisher instagramPublisher)
+                        await instagramPublisher.EnsureBridgeCommentAsync(path, sidecar, CancellationToken.None);
+                    if (publishersByPlatform.TryGetValue(Platforms.Facebook, out var fbPublisher)
+                        && fbPublisher is FacebookPublisher facebookPublisher)
+                    {
+                        await facebookPublisher.EnsureBridgeCommentAsync(path, sidecar, CancellationToken.None);
+                        // Star thumbnail (Rishi 2026-11-28): the Short's
+                        // frame-0 star photo as the video's preferred
+                        // thumbnail, healed here when the publish-time
+                        // attempt missed. Best-effort; never fails the run.
+                        await facebookPublisher.EnsureThumbnailAsync(path, sidecar, CancellationToken.None);
+                    }
+                    // YouTube Short thumbnail (Fix 2, Rishi 2026-12-01,
+                    // closes the Rock gap): healed here when the
+                    // publish-time attempt missed — notably the
+                    // PublishAsync early return on an already-live
+                    // ExistingId, which skips the thumbnail step
+                    // entirely. Best-effort; never fails the run.
+                    if (publishersByPlatform.TryGetValue(Platforms.YouTube, out var ytPublisherThumb)
+                        && ytPublisherThumb is YouTubePublisher youtubePublisherThumb)
+                        await youtubePublisherThumb.EnsureThumbnailAsync(path, sidecar, CancellationToken.None);
+                    if (publishersByPlatform.TryGetValue(Platforms.Threads, out var threadsPublisher)
+                        && threadsPublisher is ThreadsPublisher threadsPublisherTyped)
+                        await threadsPublisherTyped.EnsureBridgeCommentAsync(path, sidecar, CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    log.Warn($"  [bridge-comment] reconciliation failed for {Path.GetFileName(path)}: {ex.Message}; will retry next run");
+                }
+            }
+
+            // AI label on Facebook (Rishi 2026-11-29, "build the automatic
+            // Facebook AI label"): the v27.0 post-edit that marks a
+            // published Page video as AI-generated, healed here when the
+            // publish-time attempt missed. Best-effort; never fails the
+            // run. Unlike the bridge comment and thumbnail above, this is
+            // NOT vertical-only — every trendlinenow Facebook video carries
+            // the label, long-form too.
+            if (channel.Equals("trendlinenow", StringComparison.OrdinalIgnoreCase)
+                && publishersByPlatform.TryGetValue(Platforms.Facebook, out var fbPublisherAi)
+                && fbPublisherAi is FacebookPublisher facebookPublisherAi)
+            {
+                step = "ai-label reconciliation";
+                try
+                {
+                    await facebookPublisherAi.EnsureAiLabelAsync(path, sidecar, CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    log.Warn($"  [facebook] ai-label reconciliation failed for {Path.GetFileName(path)}: {ex.Message}; will retry next run");
+                }
+            }
+
             // This video's own processing reached the end without throwing, whatever the
             // per-target outcomes were — clear any crash-retry count from an earlier run.
             ClearCrashRetryState(path);
@@ -549,6 +519,11 @@ static async Task<int> RunAsync(AppConfig cfg, Logger log)
                                 Tags = sidecar.Tags,
                                 ThumbnailPath = sidecar.ThumbnailPath,
                                 PublishedAt = sidecar.PublicationFor("youtube").At ?? DateTimeOffset.UtcNow,
+                                // Fix #7: the winning title's formula type,
+                                // so the pattern log can compare formula
+                                // types across videos (null on sidecars
+                                // written before the fix).
+                                TitleFormulaType = sidecar.TitleFormulaType,
                             },
                             // L82: wire the helper's log sink into the run log.
                             msg => log.Warn(msg));
@@ -662,120 +637,6 @@ static async Task<int> RunAsync(AppConfig cfg, Logger log)
 // headroom guard, not a bill.
 static int EstimateYouTubeQuotaUnits(int youtubeDispatches) => youtubeDispatches * 1700;
 
-// Fix #5: whether the day's YouTube headroom allows one more (~1,700-unit)
-// dispatch for a bonus second Short. todayRows = analytics-log rows with a
-// YouTube publish dated today; runDispatches = YouTube dispatches already
-// made this run; +1 is the second Short itself. The 10,000/day project
-// quota is the same figure B31 logs. Best-effort guard, not a bill: a row
-// lands only once a video's targets are all terminal, so a same-day YouTube
-// publish still mid-flight is not counted — the API's own 403
-// quotaExceeded remains the backstop.
-static bool YouTubeShort2QuotaAllows(int todayRows, int runDispatches) =>
-    EstimateYouTubeQuotaUnits(todayRows + runDispatches + 1) <= 10_000;
-
-// The PublishAfterUtc comparison behind the second-Short hold: the
-// finish writes PublishAfterUtc = finish time + 12h into the second
-// Short's sidecar only (see ShortRules.SecondShortHoldUntil), and it
-// governs only as the FALLBACK when the main Short's sidecar cannot be
-// found (see SecondShortHoldReason). A hold in the future holds the whole
-// file; a hold in the past, a hold exactly now, or no hold (null) never
-// holds. Pure so the rule is pinned by tests without restructuring the
-// dispatch loop — see SecondShortUploadTests.
-static bool IsPublishHeld(DateTimeOffset? publishAfterUtc, DateTimeOffset now) =>
-    publishAfterUtc.HasValue && publishAfterUtc.Value > now;
-
-// Re-anchor the second Short's stored PublishAfterUtc to the governing
-// hold — the main Short's live publish time + 12h — when the main Short
-// IS published (rules-agent handoff, Rishi 2026-11-27). Returns true when
-// the stored value was rewritten (the caller saves the sidecar); false
-// when there is nothing to re-anchor (no published sibling) or the stored
-// value already equals the computed anchor as an instant (no-op, no save).
-// Pure so tests can pin it — see SecondShortUploadTests.
-static bool ReanchorPublishAfterUtc(Sidecar short2Sidecar, Sidecar? mainShortSidecar)
-{
-    if (mainShortSidecar is not null
-        && mainShortSidecar.Publications.TryGetValue(Platforms.YouTube, out var yt)
-        && yt.Status == PublishStatus.Published && yt.At.HasValue)
-    {
-        var anchored = yt.At.Value.AddHours(12);
-        if (short2Sidecar.PublishAfterUtc != anchored)
-        {
-            short2Sidecar.PublishAfterUtc = anchored;
-            return true;
-        }
-    }
-    return false;
-}
-
-// The main Short's sidecar for a second Short, mirroring
-// YouTubePublisher.FindSiblingSidecarAsync's pattern: the same directory
-// first (main Short still in the watch dir), then done/<slug>-short/
-// (the main Short usually moved there after publishing — by the time the
-// uploader reaches the second Short on a later run). Returns null when no
-// sidecar can be found OR loaded: a corrupt/unreadable main-Short sidecar
-// must not fail the second Short (no crash retry, no failed/ move), so it
-// falls through to the PublishAfterUtc fallback exactly like "not found".
-static async Task<Sidecar?> FindMainShortSidecarAsync(string short2Path, Action<string>? log = null)
-{
-    var longFormSlug = ShortVideo.LongFormSlug(Path.GetFileNameWithoutExtension(short2Path));
-    if (longFormSlug is null)
-        return null;
-    var mainShortSlug = longFormSlug + ShortVideo.Suffix;
-    var channelDir = Path.GetDirectoryName(short2Path);
-    if (channelDir is null)
-        return null;
-
-    foreach (var candidate in new[]
-    {
-        Path.Combine(channelDir, mainShortSlug + ".mp4"),
-        Path.Combine(channelDir, "done", mainShortSlug, mainShortSlug + ".mp4"),
-    })
-    {
-        try
-        {
-            // Null log sink: LoadAsync already names a corrupt file in the
-            // exception it throws; the catch below logs it once.
-            var sibling = await Sidecar.LoadAsync(candidate);
-            if (sibling is not null)
-                return sibling;
-        }
-        catch (Exception ex)
-        {
-            log?.Invoke($"main-Short sidecar unreadable for {candidate}: {ex.Message}; treating as not found, falling back to PublishAfterUtc");
-        }
-    }
-    return null;
-}
-
-// The second-Short 12h hold decision, pure so tests can pin it without
-// the dispatch loop: returns the one-line hold reason (including the next
-// action), or null when the second Short may proceed now.
-// mainShortSidecar is the main Short's sidecar (null when it could not be
-// found/loaded); fallbackPublishAfterUtc is the short2's own
-// finish-written PublishAfterUtc. The anchor is the main Short's LIVE
-// YouTube publish time (Publication.At): holdUntil = At + 12h. A sibling
-// that exists but is not published yet (or has no At) holds indefinitely
-// — the second Short must never go out before the main Short. With no
-// sibling at all, the finish-written PublishAfterUtc governs instead.
-static string? SecondShortHoldReason(Sidecar? mainShortSidecar, DateTimeOffset? fallbackPublishAfterUtc, DateTimeOffset now)
-{
-    if (mainShortSidecar is not null)
-    {
-        if (mainShortSidecar.Publications.TryGetValue(Platforms.YouTube, out var yt)
-            && yt.Status == PublishStatus.Published && yt.At.HasValue)
-        {
-            var holdUntil = yt.At.Value.AddHours(12);
-            return now < holdUntil
-                ? $"main Short published {yt.At.Value.UtcDateTime:yyyy-MM-dd HH:mm:ss} UTC; 12h hold until {holdUntil.UtcDateTime:yyyy-MM-dd HH:mm:ss} UTC (anchored off the main Short's publish time); waiting for the next uploader run after the hold passes"
-                : null;
-        }
-        return "main Short not published yet; waiting for the next uploader run";
-    }
-
-    if (IsPublishHeld(fallbackPublishAfterUtc, now))
-        return $"no main-Short sidecar found; fallback PublishAfterUtc hold until {fallbackPublishAfterUtc!.Value.UtcDateTime:yyyy-MM-dd HH:mm:ss} UTC governs; waiting for the next uploader run after the hold passes";
-    return null;
-}
 
 // B27: split a scan into files old enough to process and files skipped for
 // being too new, logging each skipped file by name. Extracted from the
@@ -1094,8 +955,8 @@ static async Task<Sidecar> AppendTrendlineFooterAsync(Sidecar sidecar, string vi
 }
 
 // The long-form's published YouTube id, for a Short's "Watch the full video"
-// line. The Short filename is "<slug>-en-short.mp4" (or "<slug>-en-short2.mp4"
-// for the fix-#5 second Short) and the long-form is "<slug>-en.mp4". The
+// line. The Short filename is "<slug>-en-short.mp4" and the long-form
+// is "<slug>-en.mp4". The
 // long-form is usually already published and moved to done/<slug>/<slug>.json;
 // the watch-dir copy is the fallback for a long-form that has not been moved
 // yet. Returns null when the long-form is not published on YouTube yet - the

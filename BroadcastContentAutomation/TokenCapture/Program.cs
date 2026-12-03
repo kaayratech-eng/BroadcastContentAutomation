@@ -32,7 +32,16 @@ var credential = await GoogleWebAuthorizationBroker.AuthorizeAsync(
     // yt-analytics.readonly added 2026-11-04 for the analytics learning loop
     // (views/CTR/retention). Existing upload+readonly tokens must be
     // re-captured with this scope before the Analytics API fetch can run.
-    new[] { YouTubeService.Scope.YoutubeUpload, YouTubeService.Scope.YoutubeReadonly, "https://www.googleapis.com/auth/yt-analytics.readonly" },
+    // youtube.force-ssl added 2026-11-26 (fix #2, Shorts→long-form bridge):
+    // commentThreads.insert needs it for the Short's "Full story here"
+    // comment. A token captured before this scope was added 403s on the
+    // comment call until it is re-captured via this tool.
+    // Full youtube scope added 2026-11-26 (fix #3 follow-up): the live
+    // token carries it (playlist insert/items need it — the upload scope
+    // alone 403s), but this list did not, so the 2026-11-26 re-auth had
+    // to bypass this tool entirely. A capture through this tool without
+    // it would silently downgrade the token and break playlist linking.
+    new[] { YouTubeService.Scope.YoutubeUpload, YouTubeService.Scope.YoutubeReadonly, "https://www.googleapis.com/auth/yt-analytics.readonly", "https://www.googleapis.com/auth/youtube.force-ssl", "https://www.googleapis.com/auth/youtube" },
     "gigglegarden-channel-owner",          // user key — must match the uploader; the per-channel
                                             // folder (not this key) is what keeps channels separate
     CancellationToken.None,

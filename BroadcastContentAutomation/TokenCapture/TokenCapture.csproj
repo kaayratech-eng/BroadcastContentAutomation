@@ -6,6 +6,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Google.Apis.YouTube.v3" Version="1.68.0.3414" />
+    <PackageReference Include="Google.Apis.YouTube.v3" Version="1.68.0.3596" />
   </ItemGroup>
 </Project>

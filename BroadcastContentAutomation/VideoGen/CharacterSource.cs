@@ -21,7 +21,7 @@ record CharacterBrief(string Name, string Description, string ImagePath, string?
 static class CharacterSource
 {
     // Sidecar beside each pooled image: milo-fox.png + milo-fox.json. Source and
-    // licence are not read by anything - they are here because a monetised kids'
+    // licence are not read by anything - they are here because a monetised
     // channel needs to be able to answer where a character came from, and the answer
     // has to live next to the file rather than in someone's memory.
     private sealed record PoolEntry(string? Name, string? Description, string? Catchphrase, string? Source, string? Licence);

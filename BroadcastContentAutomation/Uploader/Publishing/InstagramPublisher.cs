@@ -1,3 +1,5 @@
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text.Json;
 using GiggleGarden.Shared;
 
@@ -13,6 +15,34 @@ namespace GiggleGarden.Uploader.Publishing;
 // media_publish. Reels are capped at 50 published posts per 24 hours per account.
 sealed class InstagramPublisher(InstagramConfig cfg, Logger log) : IPublisher
 {
+    // R2 cover upload (Fix 6, Rishi 2026-12-01): the 2-arg ctor keeps
+    // the pre-R2 shape (PermalinkTests constructs it via reflection
+    // with (cfg, logger), and R2 defaults to unconfigured, so the Reel
+    // cover stays thumb_offset=0); Program.cs uses the 3-arg ctor so
+    // the Reel cover can be the designed vertical thumb hosted on R2.
+    public InstagramPublisher(InstagramConfig cfg, R2Config r2Cfg, Logger log) : this(cfg, log)
+    {
+        _r2Cfg = r2Cfg;
+    }
+
+    private readonly R2Config _r2Cfg = new();
+
+    // Test seam (same rationale as ThreadsPublisher's HttpClientOverride):
+    // when set, the publisher uses this client instead of creating a real
+    // one. Only a client created here is disposed.
+    internal HttpClient? HttpClientOverride { get; set; }
+
+    private HttpClient CreateHttpClient(out bool owned)
+    {
+        if (HttpClientOverride is not null)
+        {
+            owned = false;
+            return HttpClientOverride;
+        }
+        owned = true;
+        return MetaGraph.CreateClient(log, "instagram");
+    }
+
     public const int CaptionLimit = 2200;
 
     public string Platform => Platforms.Instagram;
@@ -38,7 +68,7 @@ sealed class InstagramPublisher(InstagramConfig cfg, Logger log) : IPublisher
         if (string.IsNullOrWhiteSpace(cfg.IgUserId) || string.IsNullOrWhiteSpace(cfg.AccessToken))
             return PublishResult.Fatal("Instagram IgUserId or AccessToken is not configured.");
 
-        using var http = MetaGraph.CreateClient(log, "instagram");
+        var http = CreateHttpClient(out var owned);
 
         try
         {
@@ -67,16 +97,19 @@ sealed class InstagramPublisher(InstagramConfig cfg, Logger log) : IPublisher
 
             var caption = request.Sidecar.CaptionFor(Platforms.Instagram, CaptionLimit);
 
+            // Fix 6: the Reel cover is the designed vertical thumb when R2
+            // can host it (cover_url needs a public URL); otherwise
+            // thumb_offset=0 (frame 0 is the star photo, so the cover is
+            // still correct). A cover-upload failure never fails the
+            // publish — it falls back to thumb_offset=0.
+            var coverUrl = await TryUploadCoverAsync(http, request.VideoPath, request.Sidecar, ct);
+
             // 1. Container with upload_type=resumable — this is what lets us send the
             //    file directly instead of hosting it at a public URL.
+            //    Fix #6 (b): InstagramContainerFields adds is_ai_generated=true
+            //    (Meta AI info label) to every container.
             using var container = await MetaGraph.PostFormAsync(http, $"{Base}/{cfg.IgUserId}/media",
-            [
-                new("media_type", "REELS"),
-                new("upload_type", "resumable"),
-                new("caption", caption),
-                new("share_to_feed", cfg.ShareToFeed ? "true" : "false"),
-                new("access_token", cfg.AccessToken),
-            ], ct);
+                MetaGraph.InstagramContainerFields("REELS", caption, cfg.ShareToFeed, cfg.AccessToken, coverUrl), ct);
 
             var containerId = MetaGraph.RequireString(container.RootElement, "id");
 
@@ -130,6 +163,12 @@ sealed class InstagramPublisher(InstagramConfig cfg, Logger log) : IPublisher
 
             var permalink = await TryPermalinkAsync(http, mediaId, ct);
 
+            // Bridge comment (Rishi 2026-11-28): same "Full story here →"
+            // text as YouTube, on every Short. Best-effort — a failure here
+            // never fails the publish; the reconciler retries on later runs.
+            await BridgeComment.EnsureCommentAsync(Platforms.Instagram, Base, cfg.AccessToken,
+                request.VideoPath, request.Sidecar, mediaId, log, ct);
+
             return PublishResult.Ok(mediaId, permalink);
         }
         catch (MetaGraphException ex)
@@ -151,7 +190,69 @@ sealed class InstagramPublisher(InstagramConfig cfg, Logger log) : IPublisher
             return PublishResult.Retry(
                 $"Instagram unexpected error ({ex.GetType().Name}): {ex.Message}; target will retry, video already live will be re-verified via ExistingId");
         }
+        finally
+        {
+            if (owned) http.Dispose();
+        }
     }
+
+    // Fix 6: host the designed vertical thumb on R2 and return its public
+    // URL for the Reel container's cover_url. Returns null (caller keeps
+    // thumb_offset=0) when there is no designed thumb, when R2 is not
+    // configured, or when the upload fails — a cover-upload failure never
+    // fails the publish. The object is deliberately NOT deleted after
+    // publish (unlike the Threads video): Meta may fetch the cover
+    // lazily, and a ~100–300 KB JPEG in a 10 GB free tier is harmless.
+    // R2VideoStore itself is video-shaped (video/mp4 content type,
+    // "threads/" key), so the PUT is done here with S3Signer directly —
+    // same signing, image/jpeg content type, "covers/" key prefix.
+    internal async Task<string?> TryUploadCoverAsync(HttpClient http, string videoPath, Sidecar sidecar, CancellationToken ct)
+    {
+        var thumbPath = YouTubePublisher.DesignedShortThumbnailPath(videoPath, sidecar);
+        if (thumbPath is null)
+            return null;
+
+        var r2 = new R2VideoStore(_r2Cfg, log);
+        if (!r2.IsConfigured)
+        {
+            log.Info($"  [instagram] R2 is not configured; Reel cover stays thumb_offset=0 (frame 0 is the star photo).");
+            return null;
+        }
+
+        var key = "covers/" + Path.GetFileName(thumbPath);
+        try
+        {
+            string payloadHash;
+            await using (var hashStream = File.OpenRead(thumbPath))
+                payloadHash = Convert.ToHexString(await SHA256.HashDataAsync(hashStream, ct)).ToLowerInvariant();
+
+            using var request = new HttpRequestMessage(HttpMethod.Put, $"{r2.Endpoint}/{_r2Cfg.BucketName}/{key}");
+            request.Content = new StreamContent(File.OpenRead(thumbPath));
+            request.Content.Headers.ContentType = new MediaTypeHeaderValue("image/jpeg");
+            S3Signer.SignRequest(request, _r2Cfg.AccessKeyId, _r2Cfg.SecretAccessKey, R2VideoStore.Region, payloadHash);
+            using var resp = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                var body = await resp.Content.ReadAsStringAsync(ct);
+                log.Warn($"  [instagram] R2 cover upload of {Path.GetFileName(thumbPath)} failed (HTTP {(int)resp.StatusCode} {Text.Tail(body, 200)}); Reel cover stays thumb_offset=0.");
+                return null;
+            }
+            var publicUrl = r2.PublicUrlFor(key);
+            log.Info($"  [instagram] uploaded the Reel cover to {publicUrl}");
+            return publicUrl;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException)
+        {
+            log.Warn($"  [instagram] R2 cover upload of {Path.GetFileName(thumbPath)} failed ({ex.GetType().Name}: {ex.Message}); Reel cover stays thumb_offset=0.");
+            return null;
+        }
+    }
+
+    // Reconciler entry: post the bridge comment on an already-published Reel
+    // (publish-time attempt missed, or the Reel predates this code). Called
+    // from Program.cs after the targets run; best-effort, never throws.
+    internal Task<bool> EnsureBridgeCommentAsync(string videoPath, Sidecar sidecar, CancellationToken ct, string? justPublishedMediaId = null)
+        => BridgeComment.EnsureCommentAsync(Platforms.Instagram, Base, cfg.AccessToken, videoPath, sidecar, justPublishedMediaId, log, ct);
 
     private async Task<string?> TryPermalinkAsync(HttpClient http, string mediaId, CancellationToken ct)
     {

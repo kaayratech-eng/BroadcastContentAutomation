@@ -54,7 +54,7 @@ static class TopicCategoryStyles
                     "character silhouettes, glowing UI-like elements, cinematic game-trailer " +
                     "framing. Prefer striking visuals over charts - a graph only earns a " +
                     "scene if the story has a real number (sales, player count, review score).",
-                PacingRate: "+10%",
+                PacingRate: "0%",
                 PacingPitch: "+2%",
                 VisualEmphasis: "Visuals first: bold on-screen text callouts and big numbers. " +
                     "Charts only for real figures the news actually reports (sales, player " +
@@ -75,7 +75,7 @@ static class TopicCategoryStyles
                 ArtStyleGuidance: "clean editorial business visuals: trading floors, city " +
                     "skylines, charts on screens, money and market imagery. Charts and " +
                     "tables are the stars here, not decoration.",
-                PacingRate: "+10%",
+                PacingRate: "0%",
                 PacingPitch: "-2%",
                 VisualEmphasis: "Charts and tables FIRST: price/index trend lines, earnings " +
                     "figures, comparison tables. Every claim with a number gets a visual " +
@@ -106,7 +106,7 @@ static class TopicCategoryStyles
                 ArtStyleGuidance: "newsroom documentary visuals: government buildings, " +
                     "capitals, press conferences, crowds, maps. Timelines and quoted lines " +
                     "as on-screen callouts.",
-                PacingRate: "+10%",
+                PacingRate: "0%",
                 PacingPitch: "-4%",
                 VisualEmphasis: "Timelines and maps first: a timeline of how events unfolded, " +
                     "a map when geography matters, and direct quotes as big text callouts. " +
@@ -126,7 +126,7 @@ static class TopicCategoryStyles
                 ArtStyleGuidance: "dynamic sports visuals: action shots, stadiums under " +
                     "lights, athletes in motion, roaring crowds. Score and stat tables " +
                     "as clean overlays.",
-                PacingRate: "+10%",
+                PacingRate: "0%",
                 PacingPitch: "+2%",
                 VisualEmphasis: "Score tables and stat callouts: the scoreline, the key stats, " +
                     "the record broken - shown as bold on-screen numbers. A line chart " +
@@ -147,7 +147,7 @@ static class TopicCategoryStyles
                 ArtStyleGuidance: "sleek product visuals: devices, labs, clean futuristic " +
                     "spaces, glowing interfaces. Spec tables and clean diagrams as " +
                     "on-screen visuals.",
-                PacingRate: "+10%",
+                PacingRate: "0%",
                 PacingPitch: "0%",
                 VisualEmphasis: "Spec tables and clean comparison visuals: what changed, " +
                     "what it costs, how it stacks up - shown as a tidy table. A chart " +
@@ -171,7 +171,7 @@ static class TopicCategoryStyles
                 ArtStyleGuidance: "vibrant entertainment visuals: premieres, stages, " +
                     "concert lights, film-set drama. Bold text callouts for the big " +
                     "reveal (a release date, a record, a casting).",
-                PacingRate: "+10%",
+                PacingRate: "0%",
                 PacingPitch: "+2%",
                 VisualEmphasis: "Bold text callouts for the big beats: the date, the record, " +
                     "the number everyone is talking about. Tables only for a real list " +
@@ -196,7 +196,7 @@ static class TopicCategoryStyles
                 ArtStyleGuidance: "concert and studio visuals: stages under lights, " +
                     "microphones, crowds with hands up, recording studios. Bold " +
                     "callouts for chart positions and stream counts.",
-                PacingRate: "+10%",
+                PacingRate: "0%",
                 PacingPitch: "+2%",
                 VisualEmphasis: "Bold text callouts for the big beats: the chart position, " +
                     "the stream count, the record. Tables only for a real list " +
@@ -219,7 +219,7 @@ static class TopicCategoryStyles
                 ArtStyleGuidance: "fashion visuals: runways, red carpets, close-ups of " +
                     "the outfit, designers at work. Bold callouts for the designer " +
                     "and the moment.",
-                PacingRate: "+10%",
+                PacingRate: "0%",
                 PacingPitch: "+2%",
                 VisualEmphasis: "Bold text callouts for the big beats: the designer, the " +
                     "event, the look everyone is talking about. No charts - fashion " +
@@ -237,7 +237,7 @@ static class TopicCategoryStyles
                 ArtStyleGuidance: "bold editorial news visuals: the real place, the real " +
                     "people, the real moment - cinematic and human, never generic stock " +
                     "cliché.",
-                PacingRate: "+10%",
+                PacingRate: "0%",
                 PacingPitch: "-4%",
                 VisualEmphasis: "A balanced mix: a chart when the story has a real trend, a " +
                     "table for key figures, a timeline when the sequence matters, and a " +

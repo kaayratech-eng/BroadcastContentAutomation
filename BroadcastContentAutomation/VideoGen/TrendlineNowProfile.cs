@@ -111,11 +111,14 @@ static class TrendlineNowProfile
         ArtStyleSuffix = "bold editorial entertainment illustration, glamorous red-carpet and stage lighting, high contrast, photorealistic where the scene is real-world.",
 
         TitleGuidance =
-            "Shape it as a genuine hook, not a dry label - lead with the STAR'S NAME, " +
-            "then the moment or record that makes THIS telling worth clicking (e.g. " +
+            "Follow the title formula: [STAR'S NAME] + [specific event/stat] + " +
+            "[stakes or a 'Why' gap] — 50-70 chars total, hook in the first 50, " +
+            "the star's name first, statement by default. A specific number only " +
+            "when it is a story stat (234 caps, 146 goals, 32%) — never a listicle " +
+            "count. No emoji, no hashtag, no exclamation mark in the title. No vague " +
+            "'big change' / 'shocking' without naming the change (e.g. " +
             "\"Shah Rukh Khan's Comeback Broke Every Record - Here's How He Did It\", " +
-            "\"Taylor Swift Just Did What No Singer Has Ever Done\"). Include the " +
-            "concrete subject, never a vague tease alone. The title must be " +
+            "\"Taylor Swift Just Did What No Singer Has Ever Done\"). The title must be " +
             "true to the facts - no clickbait claims the video cannot back up. " +
             "Write it as a title a FAN would tap to celebrate their favourite star - " +
             "the star's name first, the achievement second, the curiosity gap third.",
@@ -265,10 +268,16 @@ static class TrendlineNowProfile
         // -10% -> 0% then -> +10% (see below), PostNarrationHoldSeconds
         // 1.5 -> 0.75s (see VideoAssembler.cs). Applies from video #3 onward;
         // video #2 was already rendered at the old pace.
-        // Rate calibrated to Rishi's reference (TikTok @untldfcts, Boriska
-        // Mars boy, 82s, ~170 wpm rapid-fire, new visual every 4-5s, no dead
-        // air): DavisNeural at +10% ≈ 165-175 wpm, matching the reference.
-        new("newsExplainer", 100, false, "+10%", "-4%", "clear, punchy, news-anchor",
+        // Rate was calibrated to Rishi's reference (TikTok @untldfcts,
+        // Boriska Mars boy, 82s, ~170 wpm rapid-fire, new visual every
+        // 4-5s, no dead air): DavisNeural at +10% was assumed ≈ 165-175
+        // wpm. Wrong: measured delivery at +10% is 205-216 wpm, with
+        // single scenes up to 336 wpm (pace verdict, all three experts,
+        // 2026-11-28). Rishi approved 0% on 2026-11-28: 0% ≈ 189 wpm
+        // (208 / 1.10), still clearly faster than video #1's "too slow"
+        // pace. Applies from the Nov 29 video; Ariana (Nov 28) was
+        // prepped at +10% before the change.
+        new("newsExplainer", 100, false, "0%", "-4%", "clear, punchy, news-anchor",
             "curious ambient", Instructions: FormatInstructions());
 
     private static FormatInstructionSet FormatInstructions()
@@ -440,7 +449,7 @@ static class TrendlineNowProfile
             - Every scene is one of three kinds, and you must pick the kind that fits
               the beat:
               - "art": an AI-generated editorial illustration of the moment (imagePrompt
-                in English, vivid and specific, no text in the image). The default for
+                in English, vivid and specific, without any lettering or signage). The default for
                 most beats.
               - "context": a real place, person, or event with no illustration - give
                 a stockQuery (2-6 plain English words for a stock photo/video search,
@@ -461,7 +470,10 @@ static class TrendlineNowProfile
             - Do not use "visual" for more than a third of the scenes, and never for
               scene 1 (the hook opens on a striking image, not a chart).
             - Keep the subject centred and clear of the top and bottom thirds so the
-              same art works cropped to both 16:9 and 9:16, no text in the image.
+              same art works cropped to both 16:9 and 9:16, without any lettering or signage.
+              (This is about the GENERATED art itself — FLUX bakes gibberish text into
+              signage. The thumbnail's 1-3 words are burned in afterwards by ffmpeg,
+              never generated into the art; see ThumbnailGuidance.)
             """;
 
         var contentRules = narrativeStructure + "\n" + hookFirstRules + "\n" + visualRules + """
@@ -483,6 +495,17 @@ static class TrendlineNowProfile
               10-20 seconds (the hook window, the first 2-3 scenes) stay on the peak
               moment and frame the bigger promise — the rewind to the beginning
               starts after the window, never inside it.
+            - THE SHORT IS THE OPENING (Rishi 2026-11-26, fix #2, Shorts→long-form
+              bridge): the first ~80 seconds of this video are also published as a
+              standalone Short. Those opening scenes must END ON AN OPEN LOOP: the
+              last opening scene leaves the central question unanswered — what
+              happens next, can the star pull it off, what the payoff will be —
+              and must NEVER state the final outcome, verdict, or resolution.
+              The payoff lives in Act 3 only; the Short teases it, it never
+              delivers it. Never end the opening on a flat summary sentence
+              ("...proving his dominance is far from over." is a verdict — that
+              belongs in Act 3). Every Act 1 scene ends on forward motion,
+              never a flat summary.
             - Structure the full runtime as a success story in three acts: Act 1 the
               peak moment and what happened; Act 2 the humble beginnings, the grind,
               and the breakthrough that changed everything; Act 3 what's new, why it
@@ -511,8 +534,11 @@ static class TrendlineNowProfile
                 "much of the frame - a red-carpet look, a stage moment, a triumphant " +
                 "expression - plus one instantly recognisable object or symbol beside " +
                 "them (a trophy, a microphone, a film camera, a game controller). Bold, " +
-                "saturated, high-contrast colours and lighting, cinematic composition, " +
-                "no text in the image.",
+                "saturated, high-contrast colours and lighting, cinematic composition. " +
+                "Keep the image itself free of any lettering or signage - the thumbnail " +
+                "builder overlays 1-3 words afterwards (fix #3, audit 2026-11-26: this " +
+                "reverses the old no-text rule; the words are burned in by ffmpeg, " +
+                "never generated into the art, so no fake gibberish text appears).",
             IntroThird: "a one-line hook naming the star's most amazing true moment " +
                 "(\"She was rejected by every studio - then she broke every record in the book.\")",
             MusicMenu: "\"tense atmospheric\", \"curious ambient\", \"driving epic\", \"mysterious tense\"",

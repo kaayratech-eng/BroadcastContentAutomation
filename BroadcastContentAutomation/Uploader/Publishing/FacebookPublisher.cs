@@ -98,6 +98,24 @@ sealed class FacebookPublisher(FacebookConfig cfg, Logger log) : IPublisher
                 },
                 cfg.ProcessingTimeoutSeconds, log, "facebook", ct);
 
+            // Bridge comment (Rishi 2026-11-28): same "Full story here →"
+            // text as YouTube, on every Short. Best-effort — a failure here
+            // never fails the publish; the reconciler retries on later runs.
+            await BridgeComment.EnsureCommentAsync(Platforms.Facebook, Base, cfg.AccessToken,
+                request.VideoPath, request.Sidecar, videoId, log, ct);
+
+            // Star thumbnail (Rishi 2026-11-28): the Short's frame-0 star
+            // photo as the video's preferred thumbnail. Best-effort; the
+            // reconciler retries on later runs.
+            await EnsureThumbnailAsync(request.VideoPath, request.Sidecar, ct, videoId);
+
+            // AI label (Rishi 2026-11-29): the published Page video is
+            // marked AI-generated via the Graph API v27.0 post-edit.
+            // Best-effort like the bridge comment and thumbnail: a failure
+            // never fails the publish, the flag stays false, and the
+            // reconciler retries on later runs.
+            await EnsureAiLabelAsync(request.VideoPath, request.Sidecar, ct, videoId);
+
             return PublishResult.Ok(videoId, $"https://www.facebook.com/{cfg.PageId}/videos/{videoId}");
         }
         catch (MetaGraphException ex)
@@ -118,6 +136,202 @@ sealed class FacebookPublisher(FacebookConfig cfg, Logger log) : IPublisher
             // ExistingId on the next run.
             return PublishResult.Retry(
                 $"Facebook unexpected error ({ex.GetType().Name}): {ex.Message}; target will retry, video already live will be re-verified via ExistingId");
+        }
+    }
+
+    // Test seam: frame-0 extraction (ffmpeg). Tests set this to a fake
+    // that writes a canned JPEG; production uses MediaProbe (ffmpeg).
+    internal Func<string, string, bool>? FrameZeroExtractor { get; set; }
+
+    // Reconciler entry: post the bridge comment on an already-published
+    // video (publish-time attempt missed, or the video predates this code).
+    // Called from Program.cs after the targets run; best-effort, never throws.
+    internal Task<bool> EnsureBridgeCommentAsync(string videoPath, Sidecar sidecar, CancellationToken ct, string? justPublishedVideoId = null)
+        => BridgeComment.EnsureCommentAsync(Platforms.Facebook, Base, cfg.AccessToken, videoPath, sidecar, justPublishedVideoId, log, ct);
+
+    // Star-thumbnail rule (Rishi 2026-11-28): every Facebook video carries
+    // an explicit thumbnail — the Short's frame-0 star photo (1080x1920),
+    // uploaded as the video's preferred thumbnail via POST
+    // /{video-id}/thumbnails (multipart source + is_preferred=true).
+    // Needs pages_read_user_content + pages_manage_engagement +
+    // pages_show_list — all already on the channel's Page token.
+    // Best-effort like the bridge comment: a failure never fails the
+    // publish, the flag stays false, and a later run retries. httpClient
+    // is an injectable transport for tests; null creates a real client.
+    internal async Task<bool> EnsureThumbnailAsync(string videoPath, Sidecar sidecar, CancellationToken ct,
+        string? justPublishedVideoId = null, HttpClient? httpClient = null)
+    {
+        string? videoId = justPublishedVideoId;
+        try
+        {
+            if (!sidecar.Channel.Equals("trendlinenow", StringComparison.OrdinalIgnoreCase))
+            {
+                log.Info($"  [facebook] skipping thumbnail for {Path.GetFileName(videoPath)}: channel is '{sidecar.Channel}', not trendlinenow; never applicable");
+                return false;
+            }
+            if (!sidecar.IsVertical)
+            {
+                log.Info($"  [facebook] skipping thumbnail for {Path.GetFileName(videoPath)}: not a vertical Short; never applicable");
+                return false;
+            }
+            if (sidecar.ThumbnailSetFacebook)
+            {
+                log.Info($"  [facebook] skipping thumbnail for {Path.GetFileName(videoPath)}: thumbnail already set; will not re-upload");
+                return false;
+            }
+            if (videoId is null)
+            {
+                if (!sidecar.Publications.TryGetValue(Platforms.Facebook, out var pub)
+                    || pub.Status != PublishStatus.Published
+                    || string.IsNullOrWhiteSpace(pub.Id))
+                {
+                    log.Info($"  [facebook] skipping thumbnail for {Path.GetFileName(videoPath)}: not published on facebook yet; will retry on reconciler runs");
+                    return false;
+                }
+                videoId = pub.Id;
+            }
+
+            // Fix 6 (Rishi 2026-12-01): the designed vertical thumb first
+            // — sidecar.ThumbnailPath, else the <slug>-en-short.thumb.jpg
+            // next to the Short (the same file YouTube uses, so every
+            // platform shows the same star cover). Frame 0 extraction is
+            // the fallback; it is the same star photo either way.
+            var thumbPath = YouTubePublisher.DesignedShortThumbnailPath(videoPath, sidecar);
+            if (thumbPath is null)
+            {
+                // Frame 0 is the clean star photo (the start-frame rule
+                // guarantees it) — the same file the YouTube Shorts thumbnail
+                // uses, so all platforms show the same star cover.
+                var frame0Path = Path.ChangeExtension(videoPath, ".frame0.jpg");
+                var extract = FrameZeroExtractor ?? ((v, o) => MediaProbe.TryExtractFrameZero(v, o, log));
+                if (!extract(videoPath, frame0Path))
+                {
+                    log.Warn($"  [facebook] thumbnail not set for {videoId}: frame 0 extraction failed; will retry on a later run.");
+                    return false;
+                }
+                thumbPath = frame0Path;
+            }
+
+            using var http = httpClient ?? MetaGraph.CreateClient(log, "facebook");
+            await using var stream = File.OpenRead(thumbPath);
+            using var fileContent = new StreamContent(stream);
+            fileContent.Headers.ContentType = new MediaTypeHeaderValue("image/jpeg");
+            using var form = new MultipartFormDataContent
+            {
+                { new StringContent("true"), "is_preferred" },
+                { new StringContent(cfg.AccessToken), "access_token" },
+                { fileContent, "source", Path.GetFileName(thumbPath) },
+            };
+            using var doc = await MetaGraph.PostMultipartAsync(http, $"{Base}/{Uri.EscapeDataString(videoId)}/thumbnails", form, ct);
+            // The thumbnails endpoint returns {"success": true} (no "id")
+            // for Page videos — verified live 2026-11-29 on the Ariana video
+            // (1136905525617479): the POST returns HTTP 200 {"success":true}
+            // and the preferred thumbnail IS set (aHash 0/64 vs frame 0).
+            // Requiring an "id" treated every success as a failure and
+            // retried forever. Accept either response shape.
+            string thumbId;
+            if (doc.RootElement.TryGetProperty("id", out var idProp) && idProp.GetString() is { Length: > 0 } idText)
+                thumbId = idText;
+            else if (doc.RootElement.TryGetProperty("success", out var ok) && ok.GetBoolean())
+                thumbId = "success";
+            else
+                throw new MetaGraphException(new MetaGraph.GraphError(0, 0,
+                    "Response did not include 'id' or 'success'.", Permanent: false));
+
+            sidecar.ThumbnailSetFacebook = true;
+            await sidecar.SaveAsync(videoPath, msg => log.Warn(msg));
+            log.Info($"  [facebook] set the star thumbnail on {videoId} (thumbnail {thumbId}).");
+            return true;
+        }
+        catch (MetaGraphException ex)
+        {
+            log.Error($"  [facebook] thumbnail not set for {videoId} (Graph {ex.Error.Code}: {ex.Message}); will retry on a later run.");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            log.Error($"  [facebook] thumbnail failed for {videoId} (video still published): {ex.Message}");
+            return false;
+        }
+    }
+
+    // Facebook AI label (Rishi 2026-11-29, "build the automatic Facebook
+    // AI label"): every trendlinenow Facebook video carries AI-generated
+    // content (photorealistic FLUX stills + a realistic AI voiceover), so
+    // the published Page video is marked AI-generated — no manual toggle
+    // in the Facebook app after each publish. Graph API v27.0 (released
+    // 2026-11-04) added an optional Boolean `is_ai_generated` to the post
+    // edit endpoints (POST /{post-id} / POST /{page-post-id}): true adds
+    // the disclosure, false clears it, omitting it keeps the existing
+    // value. The uploader stays on v21.0 for everything else — this is a
+    // TARGETED v27.0 call for the label edit only, not a migration (v27
+    // is additive/non-breaking; v21.0 retires 2027-01-21). A Page video
+    // post is edited by its video id (the post's object id). Needs
+    // pages_manage_posts, which the channel's Page token already carries.
+    // Best-effort like the bridge comment and thumbnail: a failure never
+    // fails the publish, the flag stays false, and a later run retries.
+    // Applies to every trendlinenow Facebook video (long-form too), not
+    // just vertical Shorts — unlike the thumbnail, there is no IsVertical
+    // gate. Stories are NOT covered: the v27 field is documented for
+    // editing Page posts, and a Story published via video_stories is an
+    // ephemeral story object, not an editable Page post.
+    // httpClient is an injectable transport for tests; null creates a
+    // real client.
+    internal async Task<bool> EnsureAiLabelAsync(string videoPath, Sidecar sidecar, CancellationToken ct,
+        string? justPublishedVideoId = null, HttpClient? httpClient = null)
+    {
+        string? videoId = justPublishedVideoId;
+        try
+        {
+            if (!sidecar.Channel.Equals("trendlinenow", StringComparison.OrdinalIgnoreCase))
+            {
+                log.Info($"  [facebook] skipping AI label for {Path.GetFileName(videoPath)}: channel is '{sidecar.Channel}', not trendlinenow; never applicable");
+                return false;
+            }
+            if (sidecar.AiLabelSetFacebook)
+            {
+                log.Info($"  [facebook] skipping AI label for {Path.GetFileName(videoPath)}: label already set; will not re-set it");
+                return false;
+            }
+            if (videoId is null)
+            {
+                if (!sidecar.Publications.TryGetValue(Platforms.Facebook, out var pub)
+                    || pub.Status != PublishStatus.Published
+                    || string.IsNullOrWhiteSpace(pub.Id))
+                {
+                    log.Info($"  [facebook] skipping AI label for {Path.GetFileName(videoPath)}: not published on facebook yet; will retry on reconciler runs");
+                    return false;
+                }
+                videoId = pub.Id;
+            }
+
+            using var http = httpClient ?? MetaGraph.CreateClient(log, "facebook");
+            using var doc = await MetaGraph.PostFormAsync(http,
+                $"https://graph.facebook.com/v27.0/{Uri.EscapeDataString(videoId)}",
+                [
+                    new("is_ai_generated", "true"),
+                    new("access_token", cfg.AccessToken),
+                ], ct);
+            if (!doc.RootElement.TryGetProperty("success", out var ok) || !ok.GetBoolean())
+            {
+                log.Error($"  [facebook] AI label not set for {videoId}: Graph v27.0 edit did not return success; will retry on a later run.");
+                return false;
+            }
+
+            sidecar.AiLabelSetFacebook = true;
+            await sidecar.SaveAsync(videoPath, msg => log.Warn(msg));
+            log.Info($"  [facebook] set the AI label on {videoId} (Graph v27.0 post-edit).");
+            return true;
+        }
+        catch (MetaGraphException ex)
+        {
+            log.Error($"  [facebook] AI label not set for {videoId} (Graph {ex.Error.Code}: {ex.Message}); will retry on a later run.");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            log.Error($"  [facebook] AI label failed for {videoId} (video still published): {ex.Message}");
+            return false;
         }
     }
 

@@ -1,7 +1,7 @@
 // A swappable content identity: channel name, audience/safety framing, per-format
 // prompt instructions, tag list, trend queries, and (when UsesCharacterMascot) the
-// character-mascot pool this profile's videos are built around. GiggleGardenProfile
-// is the only implementation today; ContentProfileRegistry is how --profile picks one.
+// character-mascot pool this profile's videos are built around. TrendlineNowProfile
+// and MythologyProfile are the implementations today; ContentProfileRegistry is how --profile picks one.
 //
 // Data as C#, not JSON - matches the existing provider-seam convention (see
 // IScriptProvider/ScriptProviderFactory) rather than introducing a second way of
@@ -54,7 +54,7 @@ record ContentProfile
     // This profile's own content-format catalog - replaces the old shared ContentFormat
     // enum (see ContentFormatDef below). A profile defines exactly the formats it wants;
     // nothing here is shared across profiles, so a mythology channel's formats don't have
-    // to coexist with GiggleGarden's on one fixed list.
+    // to coexist with another profile's on one fixed list.
     public required IReadOnlyList<ContentFormatDef> Formats { get; init; }
 
     // The base "always give it a colourful background" rule appended to every image/motion
@@ -255,7 +255,7 @@ record ContentProfile
 //
 // Id is the format's identity everywhere it is persisted (script.json's Format field,
 // dry-script filenames, --format matching) - profile-chosen, unique within that profile,
-// matched case-insensitively. GiggleGardenProfile's Ids are chosen to match what the old
+// matched case-insensitively. Profile Ids are chosen to match what the old
 // `ContentFormat` enum already serialized as under Sidecar.Options' CamelCase converter, so
 // nothing already on disk needed a migration.
 sealed record ContentFormatDef(

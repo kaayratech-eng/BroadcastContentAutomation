@@ -79,12 +79,10 @@ sealed class InstagramStoryPublisher(InstagramConfig cfg, Logger log) : IPublish
             }
 
             // 1. Container with upload_type=resumable, no caption (Stories don't take one).
+            //    Fix #6 (b): InstagramContainerFields adds is_ai_generated=true
+            //    (Meta AI info label) to every container.
             using var container = await MetaGraph.PostFormAsync(http, $"{Base}/{cfg.IgUserId}/media",
-            [
-                new("media_type", "STORIES"),
-                new("upload_type", "resumable"),
-                new("access_token", cfg.AccessToken),
-            ], ct);
+                MetaGraph.InstagramContainerFields("STORIES", null, null, cfg.AccessToken), ct);
 
             var containerId = MetaGraph.RequireString(container.RootElement, "id");
 

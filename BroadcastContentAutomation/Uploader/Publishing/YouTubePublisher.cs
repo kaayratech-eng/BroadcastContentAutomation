@@ -28,6 +28,12 @@ sealed class YouTubePublisher(YouTubeConfig cfg, Logger log) : IPublisher
         return true;
     }
 
+    // Fix #6: true = the disclosure is sent on videos.insert; null = the
+    // field is omitted from the request body entirely (the generated
+    // client skips nulls), so any other channel uploads exactly as before.
+    private static bool? ContainsSyntheticMediaFor(string channel) =>
+        channel.Equals("trendlinenow", StringComparison.OrdinalIgnoreCase) ? true : null;
+
     public async Task<PublishResult> PublishAsync(PublishRequest request, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(cfg.ClientSecretPath) || string.IsNullOrWhiteSpace(cfg.TokenStorePath))
@@ -68,6 +74,16 @@ sealed class YouTubePublisher(YouTubeConfig cfg, Logger log) : IPublisher
                     PrivacyStatus = cfg.PrivacyStatus,
                     SelfDeclaredMadeForKids = request.Sidecar.MadeForKids,
                     MadeForKids = request.Sidecar.MadeForKids,
+                    // Fix #6 (approved by Rishi 2026-11-28): every Spotlight Now
+                    // video contains photorealistic FLUX images of real
+                    // celebrities in scenes that never happened, so YouTube's
+                    // altered/synthetic-media disclosure
+                    // (status.containsSyntheticMedia) applies to every upload.
+                    // The TTS voice needs no disclosure — this flag is about
+                    // the imagery only. Gated to trendlinenow: any other
+                    // channel keeps its existing behaviour (null serializes
+                    // the field away entirely).
+                    ContainsSyntheticMedia = ContainsSyntheticMediaFor(request.Sidecar.Channel),
                 },
             };
 
@@ -217,8 +233,82 @@ sealed class YouTubePublisher(YouTubeConfig cfg, Logger log) : IPublisher
         }
     }
 
+    // Test seam: frame-0 extraction (ffmpeg). Tests set this to a fake
+    // that writes a canned JPEG; production uses MediaProbe (ffmpeg).
+    internal Func<string, string, bool>? FrameZeroExtractor { get; set; }
+
     private async Task TrySetThumbnailAsync(YouTubeService youtube, string videoId, string videoPath, Sidecar sidecar, CancellationToken ct)
     {
+        // Star-thumbnail rule (Rishi 2026-11-28): a Short's thumbnail is a
+        // VERTICAL (1080x1920) star photo, and the Short's frame 0 IS that
+        // photo (the start-frame rule guarantees it). So for a Short, use
+        // its own frame 0 — verified live 2026-11-28: thumbnails.set on the
+        // Ariana Short (Ai8D75AzcYw) with its frame-0 JPEG returned
+        // youtube#thumbnailSetResponse and the shortsAspectRatio thumb came
+        // back identical (aHash 0/64). The landscape .thumb.jpg is the
+        // wrong shape for a Short (it was what the uploader set before).
+        var fileName = Path.GetFileName(videoPath);
+        if (ShortVideo.IsShort(videoPath))
+        {
+            // Fix 2 (Rishi 2026-12-01, closes the Rock gap): a Short's
+            // thumbnail is a VERTICAL (1080x1920) star photo. Sources, in
+            // order: (1) the designed vertical thumb — sidecar
+            // ThumbnailPath, else the <slug>-en-short.thumb.jpg file next
+            // to the Short; (2) the Short's own frame 0, which IS that
+            // photo (the start-frame rule guarantees it). A 16:9 landscape
+            // thumb is NEVER a Short thumbnail — the sibling
+            // <base>.thumb.jpg and the done/ copy are the long-form's
+            // landscape thumbnail, and the old fall-through to them is
+            // what a missed Short thumbnail used to ship with. If both
+            // vertical sources fail, the flag stays false and the
+            // reconciler retries on a later run — the Short ships with
+            // YouTube's auto-picked frame, and the log says so loudly,
+            // naming the video.
+            var designed = DesignedShortThumbnailPath(videoPath, sidecar);
+            if (designed is not null)
+            {
+                try
+                {
+                    await SetThumbnailBytesAsync(youtube, videoId, designed, videoPath, sidecar, ct);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    log.Warn($"  [youtube] designed thumbnail upload failed for {videoId} ({ex.Message}); falling back to frame 0.");
+                }
+            }
+
+            var frame0Path = Path.ChangeExtension(videoPath, ".frame0.jpg");
+            var extract = FrameZeroExtractor ?? ((v, o) => MediaProbe.TryExtractFrameZero(v, o, log));
+            if (extract(videoPath, frame0Path))
+            {
+                try
+                {
+                    await SetThumbnailBytesAsync(youtube, videoId, frame0Path, videoPath, sidecar, ct);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    // The frame-0 upload failed (quota, 403, …) — no
+                    // landscape fallback for a Short (see above).
+                    log.Warn($"  [youtube] frame-0 thumbnail upload failed for {videoId} ({ex.Message}); no landscape fallback for a Short.");
+                }
+            }
+            else
+            {
+                log.Warn($"  [youtube] frame 0 extraction failed for {fileName}; no landscape fallback for a Short.");
+            }
+
+            // Was a silent fall-through to the landscape lookup: every
+            // Short whose frame 0 failed published with YouTube's
+            // auto-picked frame and nothing in the log said why. Say it,
+            // naming the video — and leave ThumbnailSetYouTube false so
+            // the reconciler retries while the Short is in the watch dir.
+            log.Warn($"  [youtube] no custom thumbnail set for {Path.GetFileName(videoPath)} (Short): " +
+                     "no designed vertical thumb and frame 0 failed; publishing with YouTube's auto-picked frame; will retry on reconciler runs.");
+            return;
+        }
+
         var thumbPath = ResolveThumbnailPath(videoPath, sidecar);
         if (thumbPath is null)
         {
@@ -232,22 +322,138 @@ sealed class YouTubePublisher(YouTubeConfig cfg, Logger log) : IPublisher
 
         try
         {
-            var bytes = await File.ReadAllBytesAsync(thumbPath, ct);
-            using var content = new ByteArrayContent(bytes);
-            content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("image/jpeg");
-            // youtube.HttpClient carries the OAuth credential, so this request is signed.
-            using var response = await youtube.HttpClient.PostAsync(
-                $"https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={Uri.EscapeDataString(videoId)}&uploadType=media",
-                content, ct);
-            response.EnsureSuccessStatusCode();
-            // Name the thumbnail file, not just the fact one was set: the
-            // run log is the proof a second Short used its OWN thumbnail
-            // (<slug>-en-short2.thumb.jpg) rather than YouTube's auto frame.
-            log.Info($"  [youtube] custom thumbnail set ({thumbPath})");
+            await SetThumbnailBytesAsync(youtube, videoId, thumbPath, videoPath, sidecar, ct);
         }
         catch (Exception ex)
         {
             log.Error($"  [youtube] thumbnail upload failed for {videoId} (video still published): {ex.Message}");
+        }
+    }
+
+    // The designed vertical thumb for a Short: sidecar.ThumbnailPath
+    // first (VideoGen writes the <slug>-en-short.thumb.jpg path there),
+    // else the <slug>-en-short.thumb.jpg file next to the Short mp4.
+    // Short-only — for a long-form the same ChangeExtension file is its
+    // 16:9 landscape thumb. Shared with FacebookPublisher so every
+    // platform's Short cover is the same designed file.
+    internal static string? DesignedShortThumbnailPath(string videoPath, Sidecar sidecar)
+    {
+        if (!string.IsNullOrWhiteSpace(sidecar.ThumbnailPath) && File.Exists(sidecar.ThumbnailPath))
+            return sidecar.ThumbnailPath;
+        var direct = Path.ChangeExtension(videoPath, ".thumb.jpg");
+        if (File.Exists(direct)) return direct;
+        return null;
+    }
+
+    // Fix 2 (Rishi 2026-12-01): heal a missed Short thumbnail on later
+    // runs. PublishAsync's early return (ExistingId found live) skips the
+    // thumbnail step forever, and a publish-time thumbnails.set failure
+    // leaves ThumbnailSetYouTube false — both heal here while the Short
+    // is still in the watch dir. Mirrors
+    // FacebookPublisher.EnsureThumbnailAsync: best-effort, never throws,
+    // never fails the run, and never burns a publish attempt (a skip
+    // returns false without touching the API). Called from Program.cs
+    // next to the Facebook thumbnail reconciliation.
+    public async Task<bool> EnsureThumbnailAsync(string videoPath, Sidecar sidecar, CancellationToken ct)
+    {
+        YouTubeService youtube;
+        try
+        {
+            youtube = await GetServiceAsync();
+        }
+        catch (Exception ex)
+        {
+            log.Warn($"  [youtube] thumbnail reconciliation skipped for {Path.GetFileName(videoPath)} (could not authorize YouTube: {ex.Message}); will retry next run");
+            return false;
+        }
+        try
+        {
+            return await EnsureThumbnailWithServiceAsync(youtube, videoPath, sidecar, ct);
+        }
+        catch (Exception ex)
+        {
+            // Best-effort: a reconciliation failure must never fail the
+            // video's run or move it to failed/.
+            log.Warn($"  [youtube] thumbnail reconciliation failed for {Path.GetFileName(videoPath)} ({ex.Message}); will retry next run");
+            return false;
+        }
+    }
+
+    // Core healing, taking the service so tests can drive it with a
+    // canned HttpClient (same pattern as EnsurePinnedCommentAsync /
+    // ReconcileCrossLinksWithServiceAsync).
+    internal async Task<bool> EnsureThumbnailWithServiceAsync(YouTubeService youtube, string videoPath, Sidecar sidecar, CancellationToken ct)
+    {
+        if (!sidecar.Channel.Equals("trendlinenow", StringComparison.OrdinalIgnoreCase))
+        {
+            log.Info($"  [youtube] skipping thumbnail for {Path.GetFileName(videoPath)}: channel is '{sidecar.Channel}', not trendlinenow; never applicable");
+            return false;
+        }
+        if (!sidecar.IsVertical)
+        {
+            log.Info($"  [youtube] skipping thumbnail for {Path.GetFileName(videoPath)}: not a vertical Short; never applicable");
+            return false;
+        }
+        if (sidecar.ThumbnailSetYouTube)
+        {
+            log.Info($"  [youtube] skipping thumbnail for {Path.GetFileName(videoPath)}: thumbnail already set; will not re-upload");
+            return false;
+        }
+        if (!sidecar.Publications.TryGetValue(Platforms.YouTube, out var pub)
+            || pub.Status != PublishStatus.Published
+            || string.IsNullOrWhiteSpace(pub.Id))
+        {
+            log.Info($"  [youtube] skipping thumbnail for {Path.GetFileName(videoPath)}: Short is not published on YouTube yet; will retry on reconciler runs");
+            return false;
+        }
+        if (!ShortVideo.IsShort(videoPath))
+        {
+            log.Info($"  [youtube] skipping thumbnail for {Path.GetFileName(videoPath)} (Short {pub.Id}): not a Short filename; never applicable");
+            return false;
+        }
+
+        await TrySetThumbnailAsync(youtube, pub.Id, videoPath, sidecar, ct);
+        // TrySetThumbnailAsync sets ThumbnailSetYouTube only on a
+        // successful thumbnails.set (see SetThumbnailBytesAsync) — false
+        // here means the heal missed again and the next run retries.
+        return sidecar.ThumbnailSetYouTube;
+    }
+
+    // The thumbnails.set POST itself, shared by the frame-0 Short path and
+    // the landscape lookup path. Best-effort: throws, and the caller logs.
+    // Fix 2: records the success on the sidecar — ONLY here, after
+    // thumbnails.set returned 2xx, so a failure or a skipped attempt
+    // never sets the flag and the reconciler keeps retrying while the
+    // Short is in the watch dir. (The --set-thumbnail CLI path uses
+    // SetThumbnailWithServiceAsync instead, which does not touch the
+    // sidecar — a manual re-thumbnailing is not a Short heal.)
+    private async Task SetThumbnailBytesAsync(YouTubeService youtube, string videoId, string thumbPath, string videoPath, Sidecar sidecar, CancellationToken ct)
+    {
+        var bytes = await File.ReadAllBytesAsync(thumbPath, ct);
+        using var content = new ByteArrayContent(bytes);
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("image/jpeg");
+        // youtube.HttpClient carries the OAuth credential, so this request is signed.
+        using var response = await youtube.HttpClient.PostAsync(
+            $"https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={Uri.EscapeDataString(videoId)}&uploadType=media",
+            content, ct);
+        response.EnsureSuccessStatusCode();
+        // Name the thumbnail file, not just the fact one was set, so the
+        // run log is the proof a custom thumbnail was used rather than
+        // YouTube's auto frame.
+        log.Info($"  [youtube] custom thumbnail set ({thumbPath})");
+        sidecar.ThumbnailSetYouTube = true;
+        try
+        {
+            await sidecar.SaveAsync(videoPath, msg => log.Warn(msg));
+        }
+        catch (Exception ex)
+        {
+            // L13: the thumbnail IS set on YouTube; only the flag-save
+            // failed. The flag is true in memory, and Program.cs saves
+            // the sidecar again after PublishAsync returns — so log it
+            // and continue as a success instead of reporting a set
+            // thumbnail as a failure (and re-setting it on the next run).
+            log.Error($"  [youtube] thumbnail set for {videoId} but the flag could not be recorded ({ex.GetType().Name}: {ex.Message}); continuing — the sidecar save after publish will persist it.");
         }
     }
 
@@ -320,18 +526,27 @@ sealed class YouTubePublisher(YouTubeConfig cfg, Logger log) : IPublisher
         return (true, null);
     }
 
-    // VideoGen writes .thumb.jpg only for the landscape render, so a Short has
-    // none next to it — but the landscape sibling's story art (the deliberately
-    // selected scene-1 picture, not the title card) is the right thumbnail for
-    // the Short too. Fall back through: video folder, sidecar ThumbnailPath,
-    // landscape sibling ("<base>-short.mp4" -> "<base>.thumb.jpg", including the
-    // done/<base>/ copy after the long-form has moved), then any
-    // .thumb.jpg in the folder sharing the video's base-name prefix.
+    // Long-form thumbnail lookup. VideoGen writes .thumb.jpg for the
+    // landscape render; fall back through: video folder, sidecar
+    // ThumbnailPath, landscape sibling ("<base>-short.mp4" ->
+    // "<base>.thumb.jpg", including the done/<base>/ copy after the
+    // long-form has moved), then any .thumb.jpg in the folder sharing
+    // the video's base-name prefix.
     //
-    // The direct check below already covers a second Short's OWN thumbnail:
-    // finish writes "<slug>-en-short2.thumb.jpg" next to the short2 mp4, and
-    // Path.ChangeExtension maps "-short2.mp4" to exactly that file — so no
-    // special-casing is needed here. Pinned by SecondShortUploadTests.
+    // The direct check below already covers a Short's own thumbnail:
+    // Path.ChangeExtension maps "<slug>-en-short.mp4" to its
+    // "<slug>-en-short.thumb.jpg" — so no special-casing is needed here.
+    //
+    // Fix 2 (Rishi 2026-12-01): for a Short this method must NEVER return
+    // a 16:9 landscape thumb. The sibling "<base>.thumb.jpg", the done/
+    // sibling, and the prefix scan below would all resolve to the
+    // long-form's landscape thumbnail (the scan strips "-short" from both
+    // names, so the long-form thumb's stripped base EQUALS the Short's) —
+    // and a landscape thumb set on a Short is the Rock gap. A Short's only
+    // sources are the direct <slug>-en-short.thumb.jpg and
+    // sidecar.ThumbnailPath (both checked above); anything else returns
+    // null, and TrySetThumbnailAsync falls back to frame 0, never to
+    // landscape.
     private static string? ResolveThumbnailPath(string videoPath, Sidecar sidecar)
     {
         var direct = Path.ChangeExtension(videoPath, ".thumb.jpg");
@@ -339,6 +554,9 @@ sealed class YouTubePublisher(YouTubeConfig cfg, Logger log) : IPublisher
 
         if (!string.IsNullOrWhiteSpace(sidecar.ThumbnailPath) && File.Exists(sidecar.ThumbnailPath))
             return sidecar.ThumbnailPath;
+
+        if (ShortVideo.IsShort(videoPath))
+            return null;
 
         var fileName = Path.GetFileName(videoPath);
         if (fileName.EndsWith("-short.mp4", StringComparison.OrdinalIgnoreCase))
@@ -568,8 +786,9 @@ sealed class YouTubePublisher(YouTubeConfig cfg, Logger log) : IPublisher
                 shortId = pub.Id;
             }
 
-            var fileName = Path.GetFileNameWithoutExtension(videoPath);
-            if (!fileName.EndsWith("-short", StringComparison.OrdinalIgnoreCase))
+            // A Short is "<slug>-en-short" (ShortVideo.IsShort is the
+            // single definition).
+            if (!ShortVideo.IsShort(videoPath))
             {
                 log.Info($"  [youtube] skipping Short comment for {Path.GetFileName(videoPath)} (Short {shortId}): not a Short filename; never applicable");
                 return false;
@@ -755,11 +974,13 @@ sealed class YouTubePublisher(YouTubeConfig cfg, Logger log) : IPublisher
         }
     }
 
-    // The sibling sidecar of a video: "<slug>-en.mp4" <-> "<slug>-en-short.mp4"
-    // (or "<slug>-en-short2.mp4" for the fix-#5 second Short), in the watch
-    // dir or already moved to done/<slug>/. Returns null when the sibling
-    // video has not been rendered/published yet.
-    private static async Task<(Sidecar Sidecar, string VideoPath)?> FindSiblingSidecarAsync(string videoPath, bool wantShort, Action<string>? log = null)
+    // The sibling sidecar of a video: "<slug>-en.mp4" <-> "<slug>-en-short.mp4",
+    // in the watch dir or already moved to done/<slug>/. Returns null when
+    // the sibling
+    // video has not been rendered/published yet. Internal (not private) so
+    // BridgeComment can reuse the same lookup for the Instagram/Facebook
+    // bridge comment instead of duplicating the sibling search.
+    internal static async Task<(Sidecar Sidecar, string VideoPath)?> FindSiblingSidecarAsync(string videoPath, bool wantShort, Action<string>? log = null)
     {
         var fileName = Path.GetFileNameWithoutExtension(videoPath);
         var channelDir = Path.GetDirectoryName(videoPath);
@@ -776,8 +997,7 @@ sealed class YouTubePublisher(YouTubeConfig cfg, Logger log) : IPublisher
         }
         else
         {
-            // Fix #5: a second Short ("-short2") is also a Short — its
-            // long-form sibling is the same "<slug>-en".
+            // The Short's long-form sibling is "<slug>-en".
             var longFormSlug = ShortVideo.LongFormSlug(fileName);
             if (longFormSlug is null)
                 return null;

@@ -17,6 +17,53 @@ static class MediaProbe
     public sealed record ProbeResult(
         double DurationSeconds, string? VideoCodec, string? AudioCodec, int Width, int Height, double Fps);
 
+    // Frame 0 extraction (2026-11-28, star-thumbnail rule): the Short's
+    // cover on every platform is its first frame, so the first frame must
+    // be the clean star photo. Extract it as a JPEG (the Short's native
+    // 1080x1920) for the YouTube Shorts thumbnail and the Facebook video
+    // thumbnail. Returns false (never throws) when ffmpeg is unavailable
+    // or the extraction fails — callers fall back to the landscape
+    // .thumb.jpg / no thumbnail, never fail the publish.
+    public static bool TryExtractFrameZero(string videoPath, string outPath, Logger? log = null)
+    {
+        try
+        {
+            using var proc = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = "ffmpeg",
+                    Arguments = "-v error -y -i \"" + videoPath.Replace("\"", "", StringComparison.Ordinal) + "\" " +
+                                "-frames:v 1 -q:v 2 \"" + outPath.Replace("\"", "", StringComparison.Ordinal) + "\"",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                },
+            };
+            proc.Start();
+            _ = proc.StandardOutput.ReadToEnd();
+            var error = proc.StandardError.ReadToEnd();
+            if (!proc.WaitForExit(30_000))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { /* already gone */ }
+                log?.Warn($"  [ffmpeg] timed out extracting frame 0 from {Path.GetFileName(videoPath)}.");
+                return false;
+            }
+            if (proc.ExitCode != 0 || !File.Exists(outPath))
+            {
+                log?.Warn($"  [ffmpeg] could not extract frame 0 from {Path.GetFileName(videoPath)}: {error.Trim()}");
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            log?.Warn($"  [ffmpeg] frame 0 extraction failed for {Path.GetFileName(videoPath)}: {ex.Message}");
+            return false;
+        }
+    }
+
     public static ProbeResult? Probe(string videoPath, Logger? log = null)
     {
         try

@@ -167,6 +167,13 @@ static class ArticleClient
     }
 
     // The trend-context section carrying the article text, in the same
+    // Short-first (playbook #3, Rishi 2026-11-28): the confirmation count —
+    // distinct outlets (case-insensitive, blank outlets ignored) behind a
+    // fetched topic. The --short-first prep needs 2+ before it will prep.
+    internal static IReadOnlyList<string> DistinctOutlets(IReadOnlyList<Article> articles)
+        => articles.Select(a => a.Outlet).Where(o => !string.IsNullOrWhiteSpace(o))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
     // labelled shape as the Wikipedia blocks so the prompt and the gate
     // can find it by marker. Bounded: each article is capped at
     // maxCharsPerArticle and the section as a whole at maxTotalChars, so

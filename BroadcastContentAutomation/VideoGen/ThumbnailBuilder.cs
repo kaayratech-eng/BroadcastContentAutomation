@@ -28,8 +28,10 @@
 // thumbnails --source-scene N) exists precisely because viewing the
 // photos beat the blind rule for Ronaldo (scene 1 is the Madeira statue;
 // scene 8 is the close-up face).
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using GiggleGarden.Shared;
 
 static class ThumbnailBuilder
 {
@@ -62,10 +64,17 @@ static class ThumbnailBuilder
     // upper-centre, v3 widest + top band. Zoom is relative to the square
     // source (1.25 = just covers 1280 wide); the ffmpeg filter clamps the
     // scale so the crop never exceeds the image.
+    // LESS ZOOM (Rishi, 2026-11-28: "for future thumbnails do less zoom
+    // and shorten text size so we can fit such sentences"): the old set
+    // (1.55/1.35/1.25) clipped the star's hair on v2 and let the overlay
+    // cover her mouth. v1 1.55 -> 1.40, v2 1.35 -> 1.30; v3 stays at
+    // 1.25, the cover floor — below 1.25 the scale filter's
+    // max(1280, iw*zoom) makes the zoom a no-op on a 1024px square
+    // source, so 1.25 is the lowest zoom that still has an effect.
     internal static readonly (double Zoom, double AnchorX, double AnchorY)[] VariantSpecs =
     [
-        (1.55, 0.5, 0.08),
-        (1.35, 0.5, 0.30),
+        (1.40, 0.5, 0.08),
+        (1.30, 0.5, 0.30),
         (1.25, 0.5, 0.00),
     ];
 
@@ -187,12 +196,18 @@ static class ThumbnailBuilder
     // Bold-cap font size that fits the words in the 1280px thumbnail
     // with 50px margins each side. DejaVu Sans Bold / Arial Bold caps
     // average ~0.70em advance; the 0.70 factor keeps the text inside
-    // the frame instead of trusting the estimate. Clamped to [60, 140].
-    public static int FitFontSize(string words, int maxWidthPx = 1180)
+    // the frame instead of trusting the estimate. Clamped to [60, 100].
+    // SHORTER TEXT (Rishi, 2026-11-28: "shorten text size so we can fit
+    // such sentences"): the old 1180px fit with a 140 cap let a 2-word
+    // overlay cover the star's mouth. Now fits to a 900px band with a
+    // 100 cap, so a 3-word phrase like "CRITICS LOVE HER" lands at
+    // 80px (was 105px) and still passes the 320px legibility check.
+    // The 60 floor is unchanged — the mobile check requires >= 60.
+    public static int FitFontSize(string words, int maxWidthPx = 900)
     {
-        if (string.IsNullOrWhiteSpace(words)) return 140;
+        if (string.IsNullOrWhiteSpace(words)) return 100;
         var fitted = (int)Math.Floor(maxWidthPx / (0.70 * words.Length));
-        return Math.Clamp(fitted, 60, 140);
+        return Math.Clamp(fitted, 60, 100);
     }
 
     // 320px mobile legibility check (a geometric check, not OCR: there
@@ -321,4 +336,139 @@ static class ThumbnailBuilder
         File.Copy(variants[0].Path, outputBase + ".jpg", overwrite: true);
         return new BuiltThumbnails(source, basePath, variants);
     }
+
+    // Designed vertical Reel/Short thumbnail (fix #6, 2026-12-01): the
+    // same verified real star photo + 1-3 hook words as the landscape
+    // variants, but composed for the 1080x1920 cover the Short ships
+    // with — the landscape 1280x720 variant is a letterboxed stranger on
+    // a phone feed. One variant (the v1 framing: tight + upper), written
+    // to the exact path the uploader prefers as the Short cover
+    // (<slug>-en-short.thumb.jpg). Source selection is shared with the
+    // landscape build (verified real photo first, legacy base fallback
+    // with a loud warning for a ranked star). Throws when there is no
+    // base image at all; the assemble path catches that and ships the
+    // Short without a designed cover (frame 0 is the star art).
+    public static async Task<ThumbnailVariant> BuildVerticalVariantAsync(
+        GenConfig cfg,
+        VideoScript script,
+        string legacyBase,
+        string outputPath)
+    {
+        var starMatch = StarRanking.TryMatchStar(script.Title);
+        var isRankedStar = starMatch is not null;
+        var source = SelectThumbnailSource(script, isRankedStar);
+        var basePath = source?.Path ?? legacyBase;
+        if (source is null && starMatch is not null)
+            Console.WriteLine($"Thumbnail: no verified real photo for star '{starMatch.Value.Star.Name}' — vertical variant uses legacy base {basePath}");
+        if (!File.Exists(basePath))
+            throw new FileNotFoundException($"Thumbnail base image not found: {basePath}", basePath);
+
+        var (v1Words, _, _) = DeriveOverlayWords(script.Title, starMatch?.Star.Name);
+        var fontPath = ResolveThumbnailFontPath();
+        var outDir = Path.GetDirectoryName(outputPath);
+        if (!string.IsNullOrWhiteSpace(outDir)) Directory.CreateDirectory(outDir);
+
+        // Vertical zoom is relative to the 1080x1920 cover floor: the
+        // scale filter multiplies the cover target by the zoom, so 1.0
+        // exactly covers and 1.10 tightens the face slightly. The
+        // landscape v1 zoom (1.40) would crop a square source to a
+        // sliver at this aspect, so the vertical variant uses its own
+        // gentler framing. Words fit to the 1080-wide band (980px with
+        // margins), same [60, 100] clamp as the landscape fit.
+        const double zoom = 1.10;
+        const double anchorX = 0.5;
+        const double anchorY = 0.08;
+        var fontSize = FitFontSize(v1Words, maxWidthPx: 980);
+        await BuildVerticalThumbnailVariantAsync(
+            cfg, basePath, v1Words, fontSize, fontPath, zoom, anchorX, anchorY, outputPath);
+        var previewPath = Path.ChangeExtension(outputPath, null) + "-320.jpg";
+        await RenderVerticalMobilePreviewAsync(cfg, outputPath, previewPath);
+        var (heightAt320, pass) = CheckVerticalMobileLegibility(fontSize);
+        return new ThumbnailVariant(
+            outputPath, v1Words, fontSize, zoom, anchorX, anchorY, heightAt320, pass, previewPath);
+    }
+
+    // 320px mobile legibility check for the 1080-wide vertical variant
+    // (mirrors CheckMobileLegibility, scaled for 1080 wide): the phone
+    // renders the 1080px-wide cover at 320px, so the cap height shrinks
+    // by 1080/320; DejaVu/Arial caps are ~0.73em. PASS needs >= 9px cap
+    // height at 320px wide — below that the words are a smear on a
+    // phone. Same >= 60 font floor as the landscape check.
+    public static (double TextHeightAt320Px, bool Pass) CheckVerticalMobileLegibility(int fontSizePx)
+    {
+        var height = fontSizePx * 0.73 * 320.0 / 1080.0;
+        return (height, height >= 9.0 && fontSizePx >= 60);
+    }
+
+    // Vertical thumbnail variant: a face-forward crop of the base image
+    // to 1080x1920 with 1-3 words of large bold text burned in at the
+    // bottom. The scale multiplies the 1080x1920 cover target by `zoom`
+    // and force_original_aspect_ratio=increase scales up until the
+    // result covers it (aspect preserved — no stretch), then the crop
+    // cuts the 1080x1920 window positioned by the anchors. The words
+    // arrive via textfile (not text=) so no escaping is needed for
+    // apostrophes or punctuation. Runs ffmpeg through ProcessHelper
+    // (VideoAssembler's own runner is private) with the same failure
+    // wording, so a failed variant reads the same in the log.
+    private static async Task BuildVerticalThumbnailVariantAsync(
+        GenConfig cfg, string baseImagePath, string overlayWords, int fontSizePx, string fontPath,
+        double zoom, double anchorX, double anchorY, string outputPath)
+    {
+        var wordsFile = outputPath + ".words.txt";
+        try
+        {
+            File.WriteAllText(wordsFile, overlayWords, new UTF8Encoding(false));
+            var coverW = (int)Math.Round(1080 * zoom);
+            var coverH = (int)Math.Round(1920 * zoom);
+            var filter =
+                $"scale={coverW}:{coverH}:force_original_aspect_ratio=increase," +
+                $"crop=1080:1920:(iw-1080)*{Invariant(anchorX)}:(ih-1920)*{Invariant(anchorY)}," +
+                $"drawtext=textfile='{FilterPath(wordsFile)}':fontfile='{FilterPath(fontPath)}':" +
+                $"fontsize={fontSizePx}:fontcolor=white:borderw=3:bordercolor=black:" +
+                $"box=1:boxcolor=black@0.55:boxborderw=20:x=40:y=h-th-40";
+            await RunFfmpegAsync(cfg,
+                ["-y", "-i", baseImagePath, "-vf", filter, "-frames:v", "1", "-q:v", "2", outputPath],
+                "vertical thumbnail variant", outputPath);
+
+            if (!File.Exists(outputPath) || new FileInfo(outputPath).Length == 0)
+                throw new Exception($"Could not build vertical thumbnail variant {Path.GetFileName(outputPath)}.");
+        }
+        finally
+        {
+            try { if (File.Exists(wordsFile)) File.Delete(wordsFile); } catch { /* best effort */ }
+        }
+    }
+
+    // 320px mobile preview of a vertical thumbnail (320x568, the
+    // 1080x1920 aspect at phone width) — the legibility check above is
+    // verified against this real scaled render, not just the arithmetic.
+    private static async Task RenderVerticalMobilePreviewAsync(GenConfig cfg, string thumbPath, string previewPath)
+    {
+        await RunFfmpegAsync(cfg,
+            ["-y", "-i", thumbPath, "-vf", "scale=320:568", "-frames:v", "1", "-q:v", "2", previewPath],
+            "vertical mobile preview render", previewPath);
+
+        if (!File.Exists(previewPath) || new FileInfo(previewPath).Length == 0)
+            throw new Exception($"Could not render vertical mobile preview {Path.GetFileName(previewPath)}.");
+    }
+
+    // ffmpeg runner for the vertical variant build (mirrors
+    // VideoAssembler.RunFfmpegAsync, which is private): no shell, so the
+    // filter string passes through untouched — the ':' and quotes inside
+    // it are ffmpeg syntax, not shell syntax.
+    private static async Task RunFfmpegAsync(GenConfig cfg, string[] args, string operation, string? outputPath = null)
+    {
+        var ffmpeg = string.IsNullOrEmpty(cfg.FfmpegPath) ? "ffmpeg" : cfg.FfmpegPath;
+        var result = await ProcessHelper.RunAsync(ffmpeg, args, what: $"ffmpeg {operation}");
+        if (result.ExitCode != 0)
+        {
+            var target = string.IsNullOrWhiteSpace(outputPath) ? "" : $" on {outputPath}";
+            throw new Exception($"ffmpeg failed (exit {result.ExitCode}) during {operation}{target}:\n{Text.Tail(result.Stderr, 2000)}");
+        }
+    }
+
+    // ffmpeg filter-path escaping (mirrors VideoAssembler's private
+    // helper): forward slashes, and a backslash before ':' so a Windows
+    // drive letter is not read as a filter-option separator.
+    private static string FilterPath(string path) => path.Replace('\\', '/').Replace(":", "\\:");
 }

@@ -25,11 +25,13 @@ internal static class PexelsSeenList
             return JsonSerializer.Deserialize<List<PexelsUsedEntry>>(
                 File.ReadAllText(manifestPath), Sidecar.Options) ?? [];
         }
-        catch
+        catch (Exception ex)
         {
             // A corrupt manifest must not kill a prep — the seen-list is a
             // best-effort guard; the quality gate's near-duplicate check is
-            // the backstop. Start fresh rather than throw.
+            // the backstop. Start fresh rather than throw — but log it: a
+            // silent reset turns the reuse guard off with no trace (L7).
+            Console.WriteLine($"  WARNING: corrupt Pexels seen-list {manifestPath} ({ex.Message}) — starting fresh; reuse guard disabled for this job");
             return [];
         }
     }

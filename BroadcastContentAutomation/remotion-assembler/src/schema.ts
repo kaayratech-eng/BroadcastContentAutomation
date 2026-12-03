@@ -52,6 +52,13 @@ export const sceneAssetSchema = z.object({
   // SPECULATION badge for these scenes. Optional so old props files still
   // validate; absent means factual.
   isSpeculative: z.boolean().optional(),
+  // Which source produced this scene's visual (e.g. "wikimedia-commons",
+  // "pexels-stock", "cloudflare-flux"). Travels in the props from
+  // VideoAssembler (B11) so a reviewer can tell stock from generated art
+  // without opening script.json. Assembly.tsx renders an AI ILLUSTRATION
+  // badge for AI-generated sources (Fix #6). Optional so old props files
+  // still validate; absent means unknown.
+  artSource: z.string().optional(),
 });
 
 export const assemblyPropsSchema = z.object({

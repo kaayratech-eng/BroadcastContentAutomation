@@ -694,6 +694,21 @@ const Outro: React.FC<{
   );
 };
 
+// Fix #6 (b): AI-generated stills get a viewer-trust label on screen. The
+// YouTube containsSyntheticMedia flag is the compliance mechanism; this badge
+// is only the on-screen treatment. AI sources: FLUX (cloudflare-flux),
+// Pollinations, Leonardo, OVH, AI Horde. Real photos (wikimedia-commons),
+// stock (pexels-stock) and native data visuals (remotion-visual) get no label.
+const AI_ART_SOURCES = new Set([
+  "cloudflare-flux",
+  "pollinations",
+  "leonardo",
+  "ovhcloud",
+  "ai-horde",
+]);
+const isAiArt = (artSource?: string): boolean =>
+  !!artSource && AI_ART_SOURCES.has(artSource);
+
 const Scene: React.FC<{ asset: SceneAsset; durationInFrames: number; isHook?: boolean }> = ({
   asset,
   durationInFrames,
@@ -740,6 +755,26 @@ const Scene: React.FC<{ asset: SceneAsset; durationInFrames: number; isHook?: bo
           }}
         >
           SPECULATION
+        </div>
+      ) : null}
+      {isAiArt(asset.artSource) ? (
+        <div
+          style={{
+            position: "absolute",
+            top: "4%",
+            right: "3%",
+            opacity: badgeOpacity,
+            backgroundColor: "rgba(0,0,0,0.55)",
+            color: "white",
+            fontFamily: "sans-serif",
+            fontSize: Math.round(badgeSize * 0.7),
+            fontWeight: 700,
+            letterSpacing: Math.round(width * 0.001),
+            padding: `${Math.round(width * 0.004)}px ${Math.round(width * 0.012)}px`,
+            borderRadius: 999,
+          }}
+        >
+          AI ILLUSTRATION
         </div>
       ) : null}
     </AbsoluteFill>
