@@ -398,6 +398,14 @@ public class AttemptAndCrossLinkTests
         public List<(string Method, string Url, string Body)> Requests { get; } = [];
         public int PutCount => Requests.Count(r => r.Method == "PUT");
 
+        // Fix #2: every commentThreads.insert the fake receives, recorded
+        // with the video id + text so tests can prove the Short's comment
+        // was posted exactly once with the exact wording. Set
+        // FailCommentsWith403 to replay a token that predates the
+        // youtube.force-ssl scope.
+        public List<(string VideoId, string Text)> CommentPosts { get; } = [];
+        public bool FailCommentsWith403 { get; set; }
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             // The Google client gzips request bodies by default (GZipEnabled),
@@ -405,6 +413,20 @@ public class AttemptAndCrossLinkTests
             var body = await ReadBodyAsync(request, ct);
             Requests.Add((request.Method.Method, request.RequestUri!.ToString(), body));
             var path = request.RequestUri.AbsolutePath;
+
+            if (request.Method == HttpMethod.Post && path.Contains("/youtube/v3/commentThreads", StringComparison.Ordinal))
+            {
+                if (FailCommentsWith403)
+                    return JsonResponse(HttpStatusCode.Forbidden,
+                        """{"error":{"code":403,"message":"The request cannot be completed because you have exceeded your quota."}}""");
+                using var doc = JsonDocument.Parse(body);
+                var snippet = doc.RootElement.GetProperty("snippet");
+                CommentPosts.Add((
+                    snippet.GetProperty("videoId").GetString() ?? "",
+                    snippet.GetProperty("topLevelComment").GetProperty("snippet").GetProperty("textOriginal").GetString() ?? ""));
+                return JsonResponse(HttpStatusCode.OK,
+                    JsonSerializer.Serialize(new { id = "thread1", snippet = new { videoId = CommentPosts[^1].VideoId } }));
+            }
 
             if (request.Method == HttpMethod.Get && path.Contains("/youtube/v3/videos", StringComparison.Ordinal))
             {
@@ -592,16 +614,26 @@ public class AttemptAndCrossLinkTests
         Assert.Contains("Watch the 60-second version: https://youtu.be/short123", handler.Videos["long456"].Description);
         Assert.Contains("Watch the full video: https://youtu.be/long456", LoadSidecar(shortPath).Description);
         Assert.Contains("Watch the 60-second version: https://youtu.be/short123", LoadSidecar(longPath).Description);
+        // Fix #2: run 2 also posts the Short's "Full story here" comment
+        // (the long-form only became linkable on this run).
+        Assert.Single(handler.CommentPosts);
+        Assert.Equal("Full story here → https://youtu.be/long456", handler.CommentPosts[0].Text);
 
-        // Run 3: idempotent — no further updates.
+        // Run 3: idempotent — no further updates, no duplicate comment.
         RunReconcile(publisher, youtube, shortPath, LoadSidecar(shortPath));
         Assert.Equal(2, handler.PutCount);
+        Assert.Single(handler.CommentPosts);
 
-        // No re-upload ever happened: every request was a GET or a PUT on
-        // the videos endpoint (list/update), never an upload initiation.
-        Assert.DoesNotContain(handler.Requests, r => r.Method == "POST");
+        // No re-upload ever happened: the only POST is the Short's comment
+        // (fix #2) — every other request is a GET or a PUT on the videos
+        // endpoint, never an upload initiation.
+        var posts = handler.Requests.Where(r => r.Method == "POST").ToList();
+        Assert.Single(posts);
+        Assert.Contains("/youtube/v3/commentThreads", posts[0].Url, StringComparison.Ordinal);
         Assert.DoesNotContain(handler.Requests, r => r.Url.Contains("uploadType", StringComparison.Ordinal));
-        Assert.All(handler.Requests, r => Assert.Contains("/youtube/v3/videos", r.Url, StringComparison.Ordinal));
+        Assert.All(handler.Requests, r => Assert.True(
+            r.Url.Contains("/youtube/v3/videos", StringComparison.Ordinal) ||
+            r.Url.Contains("/youtube/v3/commentThreads", StringComparison.Ordinal)));
     }
 
     [Fact]
@@ -694,8 +726,9 @@ public class AttemptAndCrossLinkTests
     [Fact]
     public void CrossLink_AlreadyLinked_IsNoop()
     {
-        // Both directions already live and both sidecars already carry the
-        // links: reconciliation must not touch anything.
+        // Both directions already live, both sidecars already carry the
+        // links, and the comment is already posted: reconciliation must not
+        // touch anything.
         var dir = TempDir("xlink-noop");
         var channelDir = Path.Combine(dir, "trendlinenow");
         Directory.CreateDirectory(channelDir);
@@ -708,6 +741,9 @@ public class AttemptAndCrossLinkTests
             [("youtube", PublishStatus.Published, "short123")]);
         WriteSidecar(longPath, "Long title", longDesc, "trendlinenow", "landscape",
             [("youtube", PublishStatus.Published, "long456")]);
+        var shortSidecar = LoadSidecar(shortPath);
+        shortSidecar.PinnedCommentPosted = true;
+        SaveSidecar(shortSidecar, shortPath);
 
         var handler = new FakeYouTubeHandler();
         handler.Videos["short123"] = new FakeVideo { Title = "Short title", Description = shortDesc };
@@ -717,6 +753,7 @@ public class AttemptAndCrossLinkTests
 
         RunReconcile(publisher, youtube, shortPath, LoadSidecar(shortPath));
         Assert.Equal(0, handler.PutCount);
+        Assert.Empty(handler.CommentPosts);
     }
 
     [Fact]
@@ -769,5 +806,229 @@ public class AttemptAndCrossLinkTests
             ?? throw new DirectoryNotFoundException("Could not locate repo root (production/finish-chunks.py).");
         var source = File.ReadAllText(Path.Combine(repoRoot, "BroadcastContentAutomation", "Uploader", "Program.cs"));
         Assert.Contains("ReconcileCrossLinksAsync", source);
+    }
+
+    // ------------------------------------------------------------------
+    // Part D — Fix #2: the Short's "Full story here →" comment
+    // ------------------------------------------------------------------
+
+    private static bool RunEnsureComment(object publisher, YouTubeService youtube, string videoPath, Sidecar sidecar,
+        string? justPublishedShortId = null)
+    {
+        var method = FindInstanceMethod(publisher.GetType(), "EnsurePinnedCommentAsync");
+        var task = (Task<bool>)method.Invoke(publisher,
+            [youtube, videoPath, sidecar, CancellationToken.None, justPublishedShortId])!;
+        return task.GetAwaiter().GetResult();
+    }
+
+    private static string RepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "production", "finish-chunks.py")))
+            dir = dir.Parent;
+        return dir?.FullName
+            ?? throw new DirectoryNotFoundException("Could not locate repo root (production/finish-chunks.py).");
+    }
+
+    [Fact]
+    public void PinnedComment_ShortPostsOnceAndSetsFlag()
+    {
+        // The fix #2 happy path, via the reconciler: both directions are
+        // already cross-linked (0 PUTs), so the only new request is the one
+        // comment post — exact text, on the Short, once. A second run posts
+        // nothing: the sidecar flag is the dedupe.
+        var dir = TempDir("pin-once");
+        var channelDir = Path.Combine(dir, "trendlinenow");
+        Directory.CreateDirectory(channelDir);
+
+        var shortDesc = ShortDescWithoutLink + "\n\n🎬 Watch the full video: https://youtu.be/long456";
+        var longDesc = LongDescWithoutLink + "\n\n⚡ Watch the 60-second version: https://youtu.be/short123";
+        var shortPath = Path.Combine(channelDir, "slug-en-short.mp4");
+        var longPath = Path.Combine(channelDir, "slug-en.mp4");
+        WriteSidecar(shortPath, "Short title", shortDesc, "trendlinenow", "vertical",
+            [("youtube", PublishStatus.Published, "short123")]);
+        WriteSidecar(longPath, "Long title", longDesc, "trendlinenow", "landscape",
+            [("youtube", PublishStatus.Published, "long456")]);
+
+        var handler = new FakeYouTubeHandler();
+        handler.Videos["short123"] = new FakeVideo { Title = "Short title", Description = shortDesc };
+        handler.Videos["long456"] = new FakeVideo { Title = "Long title", Description = longDesc };
+        var youtube = CannedYouTube(handler);
+        var publisher = YouTubePublisherWith(dir);
+
+        RunReconcile(publisher, youtube, shortPath, LoadSidecar(shortPath));
+        Assert.Equal(0, handler.PutCount);
+        Assert.Single(handler.CommentPosts);
+        Assert.Equal("short123", handler.CommentPosts[0].VideoId);
+        Assert.Equal("Full story here → https://youtu.be/long456", handler.CommentPosts[0].Text);
+        Assert.True(LoadSidecar(shortPath).PinnedCommentPosted);
+
+        // Second run: the flag stops a duplicate comment.
+        RunReconcile(publisher, youtube, shortPath, LoadSidecar(shortPath));
+        Assert.Single(handler.CommentPosts);
+        Assert.Equal(0, handler.PutCount);
+    }
+
+    [Fact]
+    public void PinnedComment_LongFormNotPublishedYet_NoPost()
+    {
+        // The long-form exists as a sidecar but is not published on YouTube
+        // yet: no comment (there is no long-form URL to point at), no crash,
+        // flag stays false so a later run retries.
+        var dir = TempDir("pin-notyet");
+        var channelDir = Path.Combine(dir, "trendlinenow");
+        Directory.CreateDirectory(channelDir);
+
+        var shortPath = Path.Combine(channelDir, "slug-en-short.mp4");
+        var longPath = Path.Combine(channelDir, "slug-en.mp4");
+        WriteSidecar(shortPath, "Short title", ShortDescWithoutLink, "trendlinenow", "vertical",
+            [("youtube", PublishStatus.Published, "short123")]);
+        WriteSidecar(longPath, "Long title", LongDescWithoutLink, "trendlinenow", "landscape", []);
+
+        var handler = new FakeYouTubeHandler();
+        handler.Videos["short123"] = new FakeVideo { Title = "Short title", Description = ShortDescWithoutLink };
+        handler.Videos["long456"] = new FakeVideo { Title = "Long title", Description = LongDescWithoutLink };
+        var youtube = CannedYouTube(handler);
+        var publisher = YouTubePublisherWith(dir);
+
+        RunReconcile(publisher, youtube, shortPath, LoadSidecar(shortPath));
+        Assert.Empty(handler.CommentPosts);
+        Assert.False(LoadSidecar(shortPath).PinnedCommentPosted);
+    }
+
+    [Fact]
+    public void PinnedComment_AlreadyPosted_NoDuplicate()
+    {
+        // A Short whose flag is already set (posted on an earlier run) gets
+        // no second comment, even when everything else is in place.
+        var dir = TempDir("pin-dup");
+        var channelDir = Path.Combine(dir, "trendlinenow");
+        Directory.CreateDirectory(channelDir);
+
+        var shortDesc = ShortDescWithoutLink + "\n\n🎬 Watch the full video: https://youtu.be/long456";
+        var longDesc = LongDescWithoutLink + "\n\n⚡ Watch the 60-second version: https://youtu.be/short123";
+        var shortPath = Path.Combine(channelDir, "slug-en-short.mp4");
+        var longPath = Path.Combine(channelDir, "slug-en.mp4");
+        WriteSidecar(shortPath, "Short title", shortDesc, "trendlinenow", "vertical",
+            [("youtube", PublishStatus.Published, "short123")]);
+        WriteSidecar(longPath, "Long title", longDesc, "trendlinenow", "landscape",
+            [("youtube", PublishStatus.Published, "long456")]);
+        var shortSidecar = LoadSidecar(shortPath);
+        shortSidecar.PinnedCommentPosted = true;
+        SaveSidecar(shortSidecar, shortPath);
+
+        var handler = new FakeYouTubeHandler();
+        handler.Videos["short123"] = new FakeVideo { Title = "Short title", Description = shortDesc };
+        handler.Videos["long456"] = new FakeVideo { Title = "Long title", Description = longDesc };
+        var youtube = CannedYouTube(handler);
+        var publisher = YouTubePublisherWith(dir);
+
+        RunReconcile(publisher, youtube, shortPath, LoadSidecar(shortPath));
+        Assert.Empty(handler.CommentPosts);
+    }
+
+    [Fact]
+    public void PinnedComment_CommentFailureDoesNotFailReconcile()
+    {
+        // The 403 case: a token captured before the youtube.force-ssl scope
+        // was added. The comment fails, the flag stays false (so a later
+        // run retries after re-authorization), and the cross-link updates
+        // still land — the failure must not break the reconciliation.
+        var dir = TempDir("pin-403");
+        var channelDir = Path.Combine(dir, "trendlinenow");
+        Directory.CreateDirectory(channelDir);
+
+        var shortPath = Path.Combine(channelDir, "slug-en-short.mp4");
+        var longPath = Path.Combine(channelDir, "slug-en.mp4");
+        WriteSidecar(shortPath, "Short title", ShortDescWithoutLink, "trendlinenow", "vertical",
+            [("youtube", PublishStatus.Published, "short123")]);
+        WriteSidecar(longPath, "Long title", LongDescWithoutLink, "trendlinenow", "landscape",
+            [("youtube", PublishStatus.Published, "long456")]);
+
+        var handler = new FakeYouTubeHandler { FailCommentsWith403 = true };
+        handler.Videos["short123"] = new FakeVideo { Title = "Short title", Description = ShortDescWithoutLink };
+        handler.Videos["long456"] = new FakeVideo { Title = "Long title", Description = LongDescWithoutLink };
+        var youtube = CannedYouTube(handler);
+        var publisher = YouTubePublisherWith(dir);
+
+        RunReconcile(publisher, youtube, shortPath, LoadSidecar(shortPath));
+
+        Assert.Equal(2, handler.PutCount);
+        Assert.Contains("Watch the full video: https://youtu.be/long456", handler.Videos["short123"].Description);
+        Assert.Empty(handler.CommentPosts);
+        Assert.Contains(handler.Requests, r => r.Method == "POST" && r.Url.Contains("commentThreads", StringComparison.Ordinal));
+        Assert.False(LoadSidecar(shortPath).PinnedCommentPosted);
+    }
+
+    [Fact]
+    public void PinnedComment_PublishTimePath_UsesJustPublishedId()
+    {
+        // The PublishAsync hook: at publish time the sidecar's YouTube
+        // publication is NOT yet Published (Program.cs sets that status
+        // only after PublishAsync returns), so the step must use the id
+        // PublishAsync just received — not the sidecar status — or it would
+        // silently no-op on every publish. Driven directly with the id.
+        var dir = TempDir("pin-pubtime");
+        var channelDir = Path.Combine(dir, "trendlinenow");
+        Directory.CreateDirectory(channelDir);
+
+        var shortPath = Path.Combine(channelDir, "slug-en-short.mp4");
+        var longPath = Path.Combine(channelDir, "slug-en.mp4");
+        WriteSidecar(shortPath, "Short title", ShortDescWithoutLink, "trendlinenow", "vertical",
+            [("youtube", PublishStatus.Failed, null)]);
+        WriteSidecar(longPath, "Long title", LongDescWithoutLink, "trendlinenow", "landscape",
+            [("youtube", PublishStatus.Published, "long456")]);
+
+        var handler = new FakeYouTubeHandler();
+        handler.Videos["long456"] = new FakeVideo { Title = "Long title", Description = LongDescWithoutLink };
+        var youtube = CannedYouTube(handler);
+        var publisher = YouTubePublisherWith(dir);
+
+        Assert.True(RunEnsureComment(publisher, youtube, shortPath, LoadSidecar(shortPath), "short123"));
+        Assert.Single(handler.CommentPosts);
+        Assert.Equal("Full story here → https://youtu.be/long456", handler.CommentPosts[0].Text);
+        Assert.True(LoadSidecar(shortPath).PinnedCommentPosted);
+    }
+
+    [Fact]
+    public void PinnedComment_TextBuilder_ExactWording()
+    {
+        // The comment text is a fixed string, never a generated variant —
+        // pin the exact wording here so a future edit cannot drift it.
+        var text = ReflectionHelper.Invoke<string>(ReflectionHelper.Uploader, "FullStoryCommentText", "long456");
+        Assert.Equal("Full story here → https://youtu.be/long456", text);
+    }
+
+    [Fact]
+    public void Scopes_IncludeForceSslAndKeepExistingScopes()
+    {
+        // Source guard: both scope declarations must carry the new
+        // youtube.force-ssl scope AND keep the three existing scopes — a
+        // dropped scope would silently downgrade the token on refresh
+        // (the yt-analytics.readonly comment in YouTubePublisher warns
+        // about exactly this failure mode).
+        var root = RepoRoot();
+        var tokenCapture = File.ReadAllText(Path.Combine(root, "BroadcastContentAutomation", "TokenCapture", "Program.cs"));
+        var publisher = File.ReadAllText(Path.Combine(root, "BroadcastContentAutomation", "Uploader", "Publishing", "YouTubePublisher.cs"));
+        foreach (var source in new[] { tokenCapture, publisher })
+        {
+            Assert.Contains("https://www.googleapis.com/auth/youtube.force-ssl", source);
+            Assert.Contains("YoutubeUpload", source);
+            Assert.Contains("YoutubeReadonly", source);
+            Assert.Contains("https://www.googleapis.com/auth/yt-analytics.readonly", source);
+        }
+    }
+
+    [Fact]
+    public void CommentStep_CalledFromPublishAndReconcile()
+    {
+        // Source guard: the comment step must be wired at BOTH call sites —
+        // at publish time (with the just-published id) and from the
+        // reconciler (for later runs). A step that exists but is never
+        // called posts nothing.
+        var root = RepoRoot();
+        var source = File.ReadAllText(Path.Combine(root, "BroadcastContentAutomation", "Uploader", "Publishing", "YouTubePublisher.cs"));
+        Assert.Contains("await EnsurePinnedCommentAsync(youtube, request.VideoPath, request.Sidecar, ct, justPublishedShortId: id);", source);
+        Assert.Contains("await EnsurePinnedCommentAsync(youtube, videoPath, sidecar, ct);", source);
     }
 }

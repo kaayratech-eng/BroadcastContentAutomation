@@ -202,9 +202,12 @@ public class AnalyticsPullTests
         Assert.Contains("Only 2 video(s) with views, 8 views in total.", brief);
         Assert.Contains("| Shorts | 1 | 3 | 0 | 0.00 |", brief);
         Assert.Contains("| Long-form | 1 | 5 | 0 | 0.00 |", brief);
-        // Each video appears once in the top-5.
-        Assert.Equal(1, CountOccurrences(brief, "aaaaaaaaaaa"));
-        Assert.Equal(1, CountOccurrences(brief, "bbbbbbbbbbb"));
+        // Each video appears once in the top-5. (The brief now also lists
+        // each video in the traffic-source and Intro sections, so the
+        // count is scoped to the Top-5 block, not the whole brief.)
+        var top5 = brief[(brief.IndexOf("## Top 5 by views", StringComparison.Ordinal))..brief.IndexOf("## Traffic sources", StringComparison.Ordinal)];
+        Assert.Equal(1, CountOccurrences(top5, "aaaaaaaaaaa"));
+        Assert.Equal(1, CountOccurrences(top5, "bbbbbbbbbbb"));
         // The daily series comes from the Analytics API (channel-level), not
         // from rows, so it is unaffected by duplicate rows.
         Assert.Contains("2026-11-26: 8 views, 0 subs gained", brief);
@@ -352,6 +355,251 @@ public class AnalyticsPullTests
             AnalyticsPull.PerVideoMetrics);
         Assert.DoesNotContain("impressions", AnalyticsPull.PerVideoMetrics);
         Assert.DoesNotContain("impressionClickThroughRate", AnalyticsPull.PerVideoMetrics);
+    }
+
+    [Fact]
+    public void TrafficSourceMetrics_ExcludeSubscribersGained()
+    {
+        // §7 (2026-11-28): the traffic-source report's ONLY metrics are
+        // engagedViews/views/estimatedMinutesWatched — adding
+        // subscribersGained 400s the query live ("query is not
+        // supported"), so subs-per-1,000-views by source is Studio-only.
+        // If Google ever allows it, this test must change deliberately.
+        Assert.Equal("views,estimatedMinutesWatched", AnalyticsPull.TrafficSourceMetrics);
+        Assert.DoesNotContain("subscribersGained", AnalyticsPull.TrafficSourceMetrics);
+        Assert.Equal("video,insightTrafficSourceType", AnalyticsPull.TrafficSourceDimensions);
+        Assert.Equal("audienceWatchRatio,relativeRetentionPerformance", AnalyticsPull.RetentionMetrics);
+        Assert.Equal("elapsedVideoTimeRatio", AnalyticsPull.RetentionDimensions);
+    }
+
+    [Fact]
+    public void IntroRetentionAt30s_PicksNearestRatioPoint()
+    {
+        // 100-point retention grid, 0.01 steps. Duration 660s: 30s is
+        // ratio 0.0455, nearest grid point 0.05.
+        var points = Enumerable.Range(1, 100)
+            .Select(i => (Ratio: i / 100.0, WatchRatio: 1.0 - i / 200.0))
+            .ToList();
+        Assert.Equal(1.0 - 5 / 200.0, AnalyticsPull.IntroRetentionAt30s(points, 660));
+        // Duration 600s: 30s is exactly ratio 0.05.
+        Assert.Equal(1.0 - 5 / 200.0, AnalyticsPull.IntroRetentionAt30s(points, 600));
+        // Duration 80s (a Short): 30s is ratio 0.375, an exact tie
+        // between 0.37 and 0.38 — the earlier point wins (pinned rule).
+        Assert.Equal(1.0 - 37 / 200.0, AnalyticsPull.IntroRetentionAt30s(points, 80));
+        // Shorter than 30s: resolves to the last point (ratio 1.00).
+        Assert.Equal(1.0 - 100 / 200.0, AnalyticsPull.IntroRetentionAt30s(points, 20));
+        // No points, or no usable duration: unknown, not zero.
+        Assert.Null(AnalyticsPull.IntroRetentionAt30s([], 660));
+        Assert.Null(AnalyticsPull.IntroRetentionAt30s(points, 0));
+        Assert.Null(AnalyticsPull.IntroRetentionAt30s(points, -5));
+    }
+
+    [Fact]
+    public void ParseIso8601DurationSeconds_ParsesYouTubeDurations()
+    {
+        Assert.Equal(661, AnalyticsPull.ParseIso8601DurationSeconds("PT11M1S"));
+        Assert.Equal(3723, AnalyticsPull.ParseIso8601DurationSeconds("PT1H2M3S"));
+        Assert.Equal(45, AnalyticsPull.ParseIso8601DurationSeconds("PT45S"));
+        Assert.Null(AnalyticsPull.ParseIso8601DurationSeconds(null));
+        Assert.Null(AnalyticsPull.ParseIso8601DurationSeconds(""));
+        Assert.Null(AnalyticsPull.ParseIso8601DurationSeconds("not-a-duration"));
+    }
+
+    [Fact]
+    public void UpdateStats_CopiesTrafficSourcesAndIntroWithoutWipingUnknowns()
+    {
+        // A pull that measured traffic + Intro replaces them; a later pull
+        // that measured neither leaves the previous values in place —
+        // "not measured yet" must never overwrite a known value with empty.
+        var dir = TempDir("traffic-update");
+        var entry = Entry("aaaaaaaaaaa", "First", "trendlinenow", "landscape");
+        entry.PublishedAt = new DateTimeOffset(2026, 11, 21, 0, 0, 0, TimeSpan.Zero);
+        Append(dir, entry);
+
+        var stats = new Dictionary<string, VideoStats>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["aaaaaaaaaaa"] = new VideoStats(10, 30, 150, 40, 2, 0, 3, 1,
+                TrafficSources: [new TrafficSourceRow("YT_SEARCH", 6, 2), new TrafficSourceRow("YT_CHANNEL", 4, 1)],
+                IntroRetention30s: 0.62,
+                VideoDurationSeconds: 660),
+        };
+        Assert.Equal(1, UpdateStats(dir, stats));
+        var loaded = Load(dir);
+        var e = loaded.Single(x => x.VideoId == "aaaaaaaaaaa");
+        Assert.Equal(2, e.TrafficSources.Count);
+        Assert.Equal(6, e.ViewsFromSource("YT_SEARCH"));
+        Assert.Equal(0.62, e.IntroRetention30s);
+        Assert.Equal(660, e.VideoDurationSeconds);
+
+        // Second pull, no traffic rows and no retention rows: keep old values.
+        var empty = new Dictionary<string, VideoStats>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["aaaaaaaaaaa"] = new VideoStats(11, 31, 150, 40, 2, 0, 3, 1),
+        };
+        Assert.Equal(1, UpdateStats(dir, empty));
+        loaded = Load(dir);
+        e = loaded.Single(x => x.VideoId == "aaaaaaaaaaa");
+        Assert.Equal(11, e.Views);
+        Assert.Equal(2, e.TrafficSources.Count);
+        Assert.Equal(6, e.ViewsFromSource("YT_SEARCH"));
+        Assert.Equal(0.62, e.IntroRetention30s);
+    }
+
+    [Fact]
+    public void UpdateStats_StampsIntroAndSearchViewsDay7Day14Once()
+    {
+        // Same stamp-once rule as ViewsDay7/Day14 (first pull at age
+        // >=7d / >=14d, never overwritten), and only when this pull
+        // actually measured the value.
+        var dir = TempDir("traffic-stamp");
+        var entry = Entry("aaaaaaaaaaa", "First", "trendlinenow", "landscape");
+        entry.PublishedAt = new DateTimeOffset(2026, 11, 10, 0, 0, 0, TimeSpan.Zero); // 18 days old
+        Append(dir, entry);
+
+        var stats = new Dictionary<string, VideoStats>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["aaaaaaaaaaa"] = new VideoStats(10, 30, 150, 40, 2, 0, 3, 1,
+                TrafficSources: [new TrafficSourceRow("YT_SEARCH", 5, 2), new TrafficSourceRow("BROWSE_FEATURES", 3, 1)],
+                IntroRetention30s: 0.62),
+        };
+        Assert.Equal(1, UpdateStats(dir, stats));
+        var e = Load(dir).Single(x => x.VideoId == "aaaaaaaaaaa");
+        Assert.Equal(10, e.ViewsDay7);
+        Assert.Equal(10, e.ViewsDay14);
+        Assert.Equal(0.62, e.IntroRetention30sDay7);
+        Assert.Equal(0.62, e.IntroRetention30sDay14);
+        Assert.Equal(5, e.SearchViewsDay7);
+        Assert.Equal(5, e.SearchViewsDay14);
+
+        // Second pull with different values: stamps frozen, current fields move.
+        var newer = new Dictionary<string, VideoStats>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["aaaaaaaaaaa"] = new VideoStats(20, 60, 150, 40, 3, 0, 3, 1,
+                TrafficSources: [new TrafficSourceRow("YT_SEARCH", 9, 4)],
+                IntroRetention30s: 0.5),
+        };
+        Assert.Equal(1, UpdateStats(dir, newer));
+        e = Load(dir).Single(x => x.VideoId == "aaaaaaaaaaa");
+        Assert.Equal(0.62, e.IntroRetention30sDay7);
+        Assert.Equal(0.62, e.IntroRetention30sDay14);
+        Assert.Equal(5, e.SearchViewsDay7);
+        Assert.Equal(5, e.SearchViewsDay14);
+        Assert.Equal(0.5, e.IntroRetention30s);
+        Assert.Equal(9, e.ViewsFromSource("YT_SEARCH"));
+    }
+
+    [Fact]
+    public void UpdateStats_DoesNotStampIntroOrSearchViewsWhenUnmeasured()
+    {
+        // An old-enough row whose pull carried no retention rows and no
+        // traffic rows stamps neither snapshot — the snapshot stays open
+        // for a later pull instead of freezing an unknown as 0.
+        var dir = TempDir("traffic-nostamp");
+        var entry = Entry("aaaaaaaaaaa", "First", "trendlinenow", "landscape");
+        entry.PublishedAt = new DateTimeOffset(2026, 11, 10, 0, 0, 0, TimeSpan.Zero);
+        Append(dir, entry);
+
+        var stats = new Dictionary<string, VideoStats>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["aaaaaaaaaaa"] = new VideoStats(10, 30, 150, 40, 2, 0, 3, 1),
+        };
+        Assert.Equal(1, UpdateStats(dir, stats));
+        var e = Load(dir).Single(x => x.VideoId == "aaaaaaaaaaa");
+        Assert.Equal(10, e.ViewsDay7); // total views still stamp
+        Assert.Null(e.IntroRetention30sDay7);
+        Assert.Null(e.IntroRetention30sDay14);
+        Assert.Null(e.SearchViewsDay7);
+        Assert.Null(e.SearchViewsDay14);
+    }
+
+    [Fact]
+    public void RenderBrief_TrafficSourceSection_ShowsPerVideoSourcesAndStudioOnlySubs()
+    {
+        var long1 = Entry("long1", "Star story one", "trendlinenow", "landscape", 10);
+        long1.TrafficSources =
+        [
+            new TrafficSourceRow("YT_SEARCH", 6, 2),
+            new TrafficSourceRow("BROWSE_FEATURES", 2, 1),
+            new TrafficSourceRow("YT_CHANNEL", 2, 0),
+        ];
+        var long2 = Entry("long2", "Star story two", "trendlinenow", "landscape", 4);
+        long2.TrafficSources = [new TrafficSourceRow("SHORTS", 4, 1)]; // arrived from a Short
+        var short1 = Entry("short1", "Star story one #Shorts", "trendlinenow", "vertical", 6);
+        short1.TrafficSources = [new TrafficSourceRow("YT_CHANNEL", 6, 0)];
+        var entries = new List<AnalyticsEntry> { long1, long2, short1 };
+        var ctx = new AnalyticsLog.BriefContext(
+            new DateTimeOffset(2026, 11, 28, 19, 0, 0, TimeSpan.Zero),
+            20, 15, 2, 0,
+            [new AnalyticsLog.DailyPoint("2026-11-28", 20, 2)],
+            SkippedOtherChannel: 0, RowsWithoutStats: 0);
+        var brief = AnalyticsLog.RenderBrief(entries, ctx);
+
+        Assert.Contains("## Traffic sources — §7", brief);
+        Assert.Contains("\"Star story one\" (long1) — 10 views: Search 6, Browse 2, Channel 2", brief);
+        Assert.Contains("\"Star story two\" (long2) — 4 views: Shorts 4", brief);
+        Assert.Contains("Channel totals by source: Search 6, Browse 2, Shorts 4, Channel 8", brief);
+        Assert.Contains("Search drove 6 view(s) in total; top search video is \"Star story one\" (long1) with 6.", brief);
+        // Subs-per-1k by source is NOT computable from the API — the brief
+        // must say so plainly instead of printing a bogus number.
+        Assert.Contains("subs gained per 1,000 views by source cannot be computed", brief);
+        Assert.Contains("Studio-only", brief);
+        // SHORTS-source proxy for the Related Video link (no click metric).
+        Assert.Contains("Long-form views that arrived from Shorts (traffic source SHORTS): 4.", brief);
+        Assert.Contains("Proxy Shorts→long-form click-through: 4 SHORTS-source long-form views / 6 Short views = 66.67%.", brief);
+    }
+
+    [Fact]
+    public void RenderBrief_IntroSection_ShowsKnownAndUnknown()
+    {
+        var known = Entry("long1", "Star story one", "trendlinenow", "landscape", 10);
+        known.IntroRetention30s = 0.62;
+        var unknown = Entry("long2", "Star story two", "trendlinenow", "landscape", 4);
+        var entries = new List<AnalyticsEntry> { known, unknown };
+        var ctx = new AnalyticsLog.BriefContext(
+            new DateTimeOffset(2026, 11, 28, 19, 0, 0, TimeSpan.Zero),
+            14, 10, 0, 0, [],
+            SkippedOtherChannel: 0, RowsWithoutStats: 0);
+        var brief = AnalyticsLog.RenderBrief(entries, ctx);
+
+        Assert.Contains("## Intro retention — first 30 seconds (§7)", brief);
+        Assert.Contains("\"Star story one\" (long1, landscape) — Intro 30s: 62%", brief);
+        Assert.Contains("\"Star story two\" (long2, landscape) — Intro 30s: — (no retention data yet)", brief);
+    }
+
+    [Fact]
+    public void RunCore_WiresTrafficSourcesAndIntroIntoBrief()
+    {
+        var dir = TempDir("traffic-runcore");
+        var logDir = TempDir("traffic-runlog");
+        Append(dir, Entry("aaaaaaaaaaa", "First", "trendlinenow", "landscape"));
+        Append(dir, Entry("bbbbbbbbbbb", "Second #Shorts", "trendlinenow", "vertical"));
+
+        var fetcher = new FakeFetcher(
+            new Dictionary<string, VideoStats>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["aaaaaaaaaaa"] = new VideoStats(10, 30, 150, 40, 1, 0, 2, 1,
+                    TrafficSources: [new TrafficSourceRow("YT_SEARCH", 6, 2), new TrafficSourceRow("SHORTS", 4, 1)],
+                    IntroRetention30s: 0.62,
+                    VideoDurationSeconds: 660),
+                ["bbbbbbbbbbb"] = new VideoStats(6, 2, 40, 60, 0, 0, 0, 0,
+                    TrafficSources: [new TrafficSourceRow("YT_CHANNEL", 6, 0)]),
+            },
+            channelViews: 16,
+            daily: [new AnalyticsLog.DailyPoint("2026-11-28", 16, 1)]);
+        var ok = RunCore(dir, fetcher, logDir);
+        Assert.True(ok);
+
+        var brief = File.ReadAllText(Path.Combine(dir, $"brief-{DateTimeOffset.UtcNow:yyyy-MM-dd}.md"));
+        Assert.Contains("## Traffic sources — §7", brief);
+        Assert.Contains("\"First\" (aaaaaaaaaaa) — 10 views: Search 6, Shorts 4", brief);
+        Assert.Contains("Search drove 6 view(s) in total", brief);
+        Assert.Contains("\"First\" (aaaaaaaaaaa, landscape) — Intro 30s: 62%", brief);
+        Assert.Contains("Long-form views that arrived from Shorts (traffic source SHORTS): 4.", brief);
+
+        var loaded = Load(dir);
+        var first = loaded.Single(e => e.VideoId == "aaaaaaaaaaa");
+        Assert.Equal(6, first.ViewsFromSource("YT_SEARCH"));
+        Assert.Equal(0.62, first.IntroRetention30s);
     }
 
     [Fact]

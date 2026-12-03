@@ -117,4 +117,88 @@ public class MetaGraphTests
             Directory.Delete(dir, recursive: true);
         }
     }
+
+    // Fix #6 (b): every Instagram container must carry the AI disclosure
+    // field, or the Reel/Story publishes without the AI info label.
+    // MetaGraph is internal, so the tests reach the helper via reflection
+    // (same pattern as the MediaExists/WaitForStatus tests above).
+    [Fact]
+    public void InstagramContainerFields_Reels_SendsIsAiGenerated()
+    {
+        var fields = ReflectionHelper.Invoke<List<KeyValuePair<string, string>>>(
+                ReflectionHelper.Uploader, "InstagramContainerFields", "REELS", "caption text", true, "tok", null)
+            .ToDictionary(kv => kv.Key, kv => kv.Value);
+        Assert.Equal("REELS", fields["media_type"]);
+        Assert.Equal("resumable", fields["upload_type"]);
+        Assert.Equal("true", fields["is_ai_generated"]);
+        Assert.Equal("caption text", fields["caption"]);
+        Assert.Equal("true", fields["share_to_feed"]);
+        Assert.Equal("tok", fields["access_token"]);
+    }
+
+    [Fact]
+    public void InstagramContainerFields_Stories_SendsIsAiGeneratedWithoutCaption()
+    {
+        var fields = ReflectionHelper.Invoke<List<KeyValuePair<string, string>>>(
+                ReflectionHelper.Uploader, "InstagramContainerFields", "STORIES", null, null, "tok", null)
+            .ToDictionary(kv => kv.Key, kv => kv.Value);
+        Assert.Equal("STORIES", fields["media_type"]);
+        Assert.Equal("true", fields["is_ai_generated"]);
+        Assert.False(fields.ContainsKey("caption"));
+        Assert.False(fields.ContainsKey("share_to_feed"));
+    }
+
+    // Star-thumbnail rule (Rishi 2026-11-28): the Reel's cover must be
+    // the clean star photo, and the Short's frame 0 IS that photo — so
+    // the container pins the cover to frame 0 (thumb_offset=0) instead
+    // of relying on the default. cover_url (Fix 6, R2-hosted designed
+    // thumb) replaces the offset when the caller has one — see the
+    // WithCoverUrl test below.
+    [Fact]
+    public void InstagramContainerFields_Reels_SendsThumbOffsetZero()
+    {
+        var fields = ReflectionHelper.Invoke<List<KeyValuePair<string, string>>>(
+                ReflectionHelper.Uploader, "InstagramContainerFields", "REELS", "caption text", true, "tok", null)
+            .ToDictionary(kv => kv.Key, kv => kv.Value);
+        Assert.Equal("0", fields["thumb_offset"]);
+    }
+
+    [Fact]
+    public void InstagramContainerFields_Stories_SendsNoThumbOffset()
+    {
+        var fields = ReflectionHelper.Invoke<List<KeyValuePair<string, string>>>(
+                ReflectionHelper.Uploader, "InstagramContainerFields", "STORIES", null, null, "tok", null)
+            .ToDictionary(kv => kv.Key, kv => kv.Value);
+        Assert.False(fields.ContainsKey("thumb_offset"));
+    }
+
+    // Fix 6 (Rishi 2026-12-01): when the uploader has a public URL for
+    // the designed vertical thumb (hosted on R2), the Reel container
+    // carries cover_url — and cover_url REPLACES thumb_offset (the two
+    // are alternative cover mechanisms), so the frame-0 pin must not
+    // stack on top of it.
+    [Fact]
+    public void InstagramContainerFields_Reels_WithCoverUrl_SendsCoverUrlNotThumbOffset()
+    {
+        var fields = ReflectionHelper.Invoke<List<KeyValuePair<string, string>>>(
+                ReflectionHelper.Uploader, "InstagramContainerFields", "REELS", "caption text", true, "tok",
+                "https://pub-abc123.r2.dev/covers/slug-en-short.thumb.jpg")
+            .ToDictionary(kv => kv.Key, kv => kv.Value);
+        Assert.Equal("https://pub-abc123.r2.dev/covers/slug-en-short.thumb.jpg", fields["cover_url"]);
+        Assert.False(fields.ContainsKey("thumb_offset"));
+        Assert.Equal("true", fields["is_ai_generated"]);
+    }
+
+    // cover_url is a REELS-only field: a Story container never carries
+    // it, even when the caller passes one.
+    [Fact]
+    public void InstagramContainerFields_Stories_WithCoverUrl_IgnoresIt()
+    {
+        var fields = ReflectionHelper.Invoke<List<KeyValuePair<string, string>>>(
+                ReflectionHelper.Uploader, "InstagramContainerFields", "STORIES", null, null, "tok",
+                "https://pub-abc123.r2.dev/covers/slug-en-short.thumb.jpg")
+            .ToDictionary(kv => kv.Key, kv => kv.Value);
+        Assert.False(fields.ContainsKey("cover_url"));
+        Assert.False(fields.ContainsKey("thumb_offset"));
+    }
 }

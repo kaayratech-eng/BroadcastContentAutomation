@@ -292,6 +292,91 @@ public class YouTubePublisherTests
     }
 
     [Fact]
+    public async Task ShortThumbnail_UsesFrameZeroNotLandscapeThumb()
+    {
+        // Star-thumbnail rule (Rishi 2026-11-28): a Short's thumbnail is
+        // a VERTICAL (1080x1920) star photo, and the Short's frame 0 IS
+        // that photo. Verified live on the Ariana Short (thumbnails.set
+        // with its frame-0 JPEG returned youtube#thumbnailSetResponse and
+        // the shortsAspectRatio thumb came back identical, aHash 0/64).
+        // The landscape .thumb.jpg next to the Short is the WRONG shape
+        // — it was what the uploader set before this rule. Assert the
+        // thumbnails.set body is the frame-0 bytes, not the landscape
+        // thumb bytes.
+        var dir = Directory.CreateDirectory(
+            Path.Combine(Path.GetTempPath(), $"l32-short-thumb-{Guid.NewGuid():N}")).FullName;
+        var logDir = Path.Combine(dir, "logs");
+        try
+        {
+            var videoPath = Path.Combine(dir, "my-video-en-short.mp4");
+            File.WriteAllText(videoPath, "");
+            // The 16:9 landscape bytes live at the LONG-FORM sibling
+            // (my-video-en.thumb.jpg) — the real 16:9 source. They must
+            // NOT live at my-video-en-short.thumb.jpg: that filename is
+            // the designed vertical thumb (fix #6) and is tried before
+            // frame 0 by design, so landscape bytes there would (correctly)
+            // win over frame 0.
+            var landscapeThumb = Path.Combine(dir, "my-video-en.thumb.jpg");
+            File.WriteAllBytes(landscapeThumb, [0xFF, 0xD8, 0xFF, 0xE0, 0x4C, 0x41, 0x4E, 0x44]); // landscape bytes
+            var frame0Bytes = new byte[] { 0xFF, 0xD8, 0xFF, 0xE1, 0x46, 0x52, 0x41, 0x4D, 0x45, 0x30 };
+
+            byte[]? postedBody = null;
+            var handler = new RecordingThumbHandler();
+            handler.Respond = _ => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"kind\":\"youtube#thumbnailSetResponse\"}", Encoding.UTF8, "application/json"),
+            };
+            var asm = ReflectionHelper.Uploader;
+            var cfgType = ReflectionHelper.FindType(asm, "YouTubeConfig");
+            var cfg = Activator.CreateInstance(cfgType)!;
+            Set(cfgType, cfg, "Enabled", true);
+            var logger = new GiggleGarden.Uploader.Logger(logDir);
+            var pubType = ReflectionHelper.FindType(asm, "YouTubePublisher");
+            var publisher = Activator.CreateInstance(pubType, cfg, logger)!;
+            var seam = pubType.GetProperty("FrameZeroExtractor", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                ?? throw new MissingMemberException("YouTubePublisher.FrameZeroExtractor");
+            seam.SetValue(publisher, (Func<string, string, bool>)((_, outPath) =>
+            {
+                File.WriteAllBytes(outPath, frame0Bytes);
+                return true;
+            }));
+            var method = pubType.GetMethod("TrySetThumbnailAsync", BindingFlags.NonPublic | BindingFlags.Instance)
+                ?? throw new MissingMethodException("YouTubePublisher.TrySetThumbnailAsync");
+            var youtube = CannedYouTube(handler);
+            var task = (Task)method.Invoke(publisher,
+                [youtube, "vid123", videoPath, new Sidecar(), CancellationToken.None])!;
+            await task;
+
+            // The handler read the body inside SendAsync (awaited), so no
+            // blocking call lives in the [Fact] body (xUnit1031).
+            postedBody = handler.Bodies.SingleOrDefault();
+            Assert.NotNull(postedBody);
+            Assert.Equal(frame0Bytes, postedBody);
+            Assert.True(File.Exists(Path.ChangeExtension(videoPath, ".frame0.jpg")));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    // Records the thumbnails.set POST bodies for the Short-thumbnail test.
+    // The body is read inside SendAsync (awaited) so no blocking call
+    // lives in the [Fact] body (xUnit1031).
+    private sealed class RecordingThumbHandler : HttpMessageHandler
+    {
+        public Func<HttpRequestMessage, HttpResponseMessage> Respond { get; set; } = _ =>
+            new HttpResponseMessage(HttpStatusCode.NotFound);
+        public List<byte[]> Bodies { get; } = [];
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.Content is not null)
+                Bodies.Add(await request.Content.ReadAsByteArrayAsync(ct));
+            return Respond(request);
+        }
+    }
+
+    [Fact]
     public void PostPublishLines_NameVideoIdAndStallIsWarn()
     {
         // L32 source guard for the other three lines the behavioral test
@@ -344,6 +429,141 @@ public class YouTubePublisherTests
             Assert.Contains("YouTube unexpected error", result.Error);
             Assert.Contains("InvalidOperationException", result.Error);
             Assert.Contains("re-verified via ExistingId", result.Error);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    // Fix #6: the videos.insert metadata body must carry
+    // status.containsSyntheticMedia=true on every trendlinenow upload
+    // (photorealistic FLUX images of real celebrities in scenes that
+    // never happened), and must NOT carry it for any other channel.
+    // Drives PublishAsync end-to-end against a canned resumable upload:
+    // the initiation POST carries the Video JSON, the chunk PUT answers
+    // with the published id.
+    private sealed class ResumableUploadHandler : HttpMessageHandler
+    {
+        public string? CapturedInsertBody { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.Method == HttpMethod.Post
+                && request.RequestUri!.AbsolutePath.Contains("/upload/youtube/v3/videos", StringComparison.Ordinal))
+            {
+                // The Google client gzip-compresses the initiation body.
+                var raw = request.Content is null
+                    ? null
+                    : await request.Content.ReadAsByteArrayAsync(ct);
+                if (raw is not null && request.Content!.Headers.ContentEncoding.Contains("gzip"))
+                {
+                    using var gz = new System.IO.Compression.GZipStream(
+                        new MemoryStream(raw), System.IO.Compression.CompressionMode.Decompress);
+                    using var reader = new StreamReader(gz, Encoding.UTF8);
+                    CapturedInsertBody = await reader.ReadToEndAsync(ct);
+                }
+                else
+                {
+                    CapturedInsertBody = raw is null ? null : Encoding.UTF8.GetString(raw);
+                }
+                var session = new HttpResponseMessage(HttpStatusCode.OK);
+                session.Headers.Location =
+                    new Uri("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&upload_id=fix6-test");
+                return session;
+            }
+            if (request.Method == HttpMethod.Put
+                && request.RequestUri!.AbsolutePath.Contains("/upload/youtube/v3/videos", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"kind":"youtube#video","id":"testvid123"}""",
+                        Encoding.UTF8, "application/json"),
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound)
+            {
+                Content = new StringContent("{}", Encoding.UTF8, "application/json"),
+            };
+        }
+    }
+
+    private static async Task<(PublishResult Result, string? InsertBody)> PublishWithCannedUploadAsync(
+        string dir, string channel, ResumableUploadHandler handler)
+    {
+        var videoPath = Path.Combine(dir, "my-video-en.mp4");
+        await File.WriteAllBytesAsync(videoPath, new byte[1024]);
+        var sidecar = new Sidecar
+        {
+            Title = "Test video",
+            Description = "Test description.",
+            Channel = channel,
+            Aspect = "landscape",
+            Targets = [Platforms.YouTube],
+        };
+
+        var asm = ReflectionHelper.Uploader;
+        var cfgType = ReflectionHelper.FindType(asm, "YouTubeConfig");
+        var cfg = Activator.CreateInstance(cfgType)!;
+        Set(cfgType, cfg, "Enabled", true);
+        // PublishAsync guards on these before GetServiceAsync; the injected
+        // canned service means they are never read.
+        Set(cfgType, cfg, "ClientSecretPath", Path.Combine(dir, "client-secrets.json"));
+        Set(cfgType, cfg, "TokenStorePath", Path.Combine(dir, "token.json"));
+        var logger = new GiggleGarden.Uploader.Logger(Path.Combine(dir, "logs"));
+        var pubType = ReflectionHelper.FindType(asm, "YouTubePublisher");
+        var publisher = Activator.CreateInstance(pubType, cfg, logger)!;
+        // Bypass credential loading: GetServiceAsync returns the cached
+        // service when _service is already set.
+        var serviceField = pubType.GetField("_service", BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? throw new MissingFieldException("YouTubePublisher._service");
+        serviceField.SetValue(publisher, CannedYouTube(handler));
+
+        var publish = pubType.GetMethod("PublishAsync", BindingFlags.Public | BindingFlags.Instance)
+            ?? throw new MissingMethodException("YouTubePublisher.PublishAsync");
+        var request = new PublishRequest(videoPath, sidecar);
+        var task = (Task<PublishResult>)publish.Invoke(publisher, [request, CancellationToken.None])!;
+        var result = await task;
+        return (result, handler.CapturedInsertBody);
+    }
+
+    [Fact]
+    public async Task Insert_SetsContainsSyntheticMedia_ForTrendlinenow()
+    {
+        var dir = Directory.CreateDirectory(
+            Path.Combine(Path.GetTempPath(), $"fix6-insert-{Guid.NewGuid():N}")).FullName;
+        try
+        {
+            var handler = new ResumableUploadHandler();
+            var (result, body) = await PublishWithCannedUploadAsync(dir, "trendlinenow", handler);
+
+            Assert.True(result.Success, $"publish failed: {result.Error}");
+            Assert.Equal("testvid123", result.Id);
+            Assert.NotNull(body);
+            Assert.Contains("\"containsSyntheticMedia\":true", body);
+            Assert.Contains("\"title\":\"Test video\"", body);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Insert_OmitsContainsSyntheticMedia_ForOtherChannel()
+    {
+        var dir = Directory.CreateDirectory(
+            Path.Combine(Path.GetTempPath(), $"fix6-insert-other-{Guid.NewGuid():N}")).FullName;
+        try
+        {
+            var handler = new ResumableUploadHandler();
+            var (result, body) = await PublishWithCannedUploadAsync(dir, "chronicleandchaos", handler);
+
+            Assert.True(result.Success, $"publish failed: {result.Error}");
+            Assert.Equal("testvid123", result.Id);
+            Assert.NotNull(body);
+            Assert.DoesNotContain("containsSyntheticMedia", body);
         }
         finally
         {

@@ -2,6 +2,7 @@
 // seen-list (VideoGen/PexelsSeenList.cs), added 2026-11-26 after the
 // Ronaldo video shipped the same night-stadium clip in scenes 26+31:
 // the stock-video path had no dedupe at all.
+using System.Text;
 using Xunit;
 
 namespace BroadcastContentAutomation.Tests;
@@ -66,6 +67,32 @@ public class PexelsSeenListTests
             // A corrupt manifest must not kill a prep — Load starts fresh.
             File.WriteAllText(manifest, "{ not json");
             Assert.Empty(PexelsSeenList.Load(manifest));
+        }
+        finally { Directory.Delete(tmp, recursive: true); }
+    }
+
+    [Fact]
+    public void PexelsSeenList_CorruptManifestLogsWarning()
+    {
+        // L7: a corrupt manifest must log a warning naming the path (and
+        // the reason) — the job still proceeds with an empty seen-list,
+        // but the disabled reuse guard is no longer invisible.
+        var tmp = Path.Combine(Path.GetTempPath(), "qg-seenlist-l7-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var manifest = Path.Combine(tmp, "pexels-video-used.json");
+            File.WriteAllText(manifest, "{ not json");
+            var sb = new StringBuilder();
+            var oldOut = Console.Out;
+            Console.SetOut(new StringWriter(sb));
+            List<PexelsUsedEntry> loaded;
+            try { loaded = PexelsSeenList.Load(manifest); }
+            finally { Console.SetOut(oldOut); }
+            Assert.Empty(loaded);
+            Assert.Contains("corrupt Pexels seen-list", sb.ToString());
+            Assert.Contains(manifest, sb.ToString());
+            Assert.Contains("reuse guard disabled", sb.ToString());
         }
         finally { Directory.Delete(tmp, recursive: true); }
     }

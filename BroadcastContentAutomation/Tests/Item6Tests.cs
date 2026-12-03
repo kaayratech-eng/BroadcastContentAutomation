@@ -852,8 +852,11 @@ public class Item6Tests
     [Fact]
     public void SecretsBackup_VerifyScriptAndRestoreDocAgreeWithReality()
     {
-        // The bundle is stale (pre-Trendline Now): the verify script must
-        // say so, and RESTORE.md must record exactly that. If the bundle
+        // The bundle is stale (pre-Trendline Now token re-auth 2026-11-28):
+        // the Facebook/Instagram tokens are PRESENT but their values differ
+        // from the live config (the 21:46 EST re-auth updated
+        // appsettings.Local.json, not the bundle). The verify script must
+        // say STALE, and RESTORE.md must record exactly that. If the bundle
         // is ever rebuilt, this test must flip with it — the doc and the
         // script must never disagree.
         var psi = new ProcessStartInfo("python3",
@@ -874,7 +877,7 @@ public class Item6Tests
         }
         else
         {
-            Assert.Contains("MISSING in bundle: trendlinenow.Facebook.AccessToken", stdout);
+            Assert.Contains("STALE in bundle (value differs from live): trendlinenow.Facebook.AccessToken", stdout);
             Assert.Contains("STALE — the bundle does NOT cover Trendline Now", restore);
             Assert.Contains("rebuild the bundle", restore);
         }

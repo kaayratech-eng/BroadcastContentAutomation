@@ -136,4 +136,45 @@ public class HashtagTests
         Assert.DoesNotContain("#news", result);
         Assert.DoesNotContain("#tech", result);
     }
+
+    // ------------------------------------------------------------------
+    // Dynamic hashtag examples (Fix 3, 2026-12-01): the prompt's
+    // hashtag examples are built from this video's star + topic words
+    // instead of the static "#SpotlightNow #bollywood #hollywood
+    // #entertainment" set, so the model favours topic-specific tags.
+    // ------------------------------------------------------------------
+
+    private static string BuildHashtagExamples(string? topic, string staticExamples) =>
+        ReflectionHelper.Invoke<string>(ReflectionHelper.VideoGen, "BuildHashtagExamples", topic, staticExamples);
+
+    private const string StaticExamples = "#SpotlightNow #bollywood #hollywood #entertainment";
+
+    [Fact]
+    public void BuildHashtagExamples_StarTopic_UsesStarAndTopicWords()
+    {
+        Assert.Equal("#SpotlightNow #SelenaGomez #Wondermind #Case",
+            BuildHashtagExamples("Selena Gomez Wondermind case dropped", StaticExamples));
+    }
+
+    [Fact]
+    public void BuildHashtagExamples_NoStarTopic_UsesTopicWords()
+    {
+        Assert.Equal("#SpotlightNow #Ukraine #Drones #Strike",
+            BuildHashtagExamples("Ukraine drones strike Russian ships Libya", StaticExamples));
+    }
+
+    [Fact]
+    public void BuildHashtagExamples_NoTopic_FallsBackToStatic()
+    {
+        Assert.Equal(StaticExamples, BuildHashtagExamples(null, StaticExamples));
+        Assert.Equal(StaticExamples, BuildHashtagExamples("", StaticExamples));
+    }
+
+    [Fact]
+    public void BuildHashtagExamples_ThinTopic_FallsBackToStatic()
+    {
+        // "COP31" yields only the channel + one topic tag — too thin
+        // to beat the static set.
+        Assert.Equal(StaticExamples, BuildHashtagExamples("COP31", StaticExamples));
+    }
 }

@@ -92,11 +92,14 @@ public class ChunkPathTests
     [Fact]
     public void FinishChunks_ShortTitle_IsPlainTitleFitTo100()
     {
-        // The vertical sidecar Title is the plain script title, fit to
-        // 100 chars — the old `fit(script["Title"] + " #Shorts", 100)`
-        // must be gone.
+        // The vertical sidecar Title comes from pick_short_title: the
+        // plain script title fit to 100 chars for pre-fix jobs, variant 2
+        // (fit to 60) when the title pick ran (fix #7). The old
+        // `fit(script["Title"] + " #Shorts", 100)` must be gone.
         var source = FinishChunksSource();
-        Assert.Contains("\"Title\": fit(script[\"Title\"], 100)", source);
+        Assert.Contains("\"Title\": pick_short_title(script)", source);
+        Assert.Contains("def pick_short_title(script):", source);
+        Assert.Contains("return fit(script[\"Title\"], 100)", source);
         Assert.DoesNotContain("fit(script[\"Title\"] + \" #Shorts\"", source);
     }
 

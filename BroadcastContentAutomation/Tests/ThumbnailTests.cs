@@ -248,12 +248,15 @@ public class ThumbnailTests
     [Fact]
     public void FitFontSizeStaysInBounds()
     {
-        // 18 chars -> floor(1180 / (0.70 * 18)) = 93.
-        Assert.Equal(93, ThumbnailBuilder.FitFontSize("LEGENDARY FAREWELL"));
-        // Short word would fit at 210 -> clamped to the 140 cap.
-        Assert.Equal(140, ThumbnailBuilder.FitFontSize("FAREWELL"));
-        // 30 chars would fit at 56 -> clamped to the 60 floor.
+        // 18 chars -> floor(900 / (0.70 * 18)) = 71.
+        Assert.Equal(71, ThumbnailBuilder.FitFontSize("LEGENDARY FAREWELL"));
+        // Short word would fit at 160 -> clamped to the 100 cap.
+        Assert.Equal(100, ThumbnailBuilder.FitFontSize("FAREWELL"));
+        // 30 chars would fit at 42 -> clamped to the 60 floor.
         Assert.Equal(60, ThumbnailBuilder.FitFontSize("ABCDEFGHIJKLMNOPQRSTUVWXYZABCD"));
+        // 3-word phrase: 16 chars -> floor(900 / (0.70 * 16)) = 80
+        // (was 105 under the old 1180/140 fit).
+        Assert.Equal(80, ThumbnailBuilder.FitFontSize("CRITICS LOVE HER"));
     }
 
     [Fact]
@@ -267,6 +270,11 @@ public class ThumbnailTests
         var (h60, pass60) = ThumbnailBuilder.CheckMobileLegibility(60);
         Assert.True(pass60);
         Assert.Equal(10.95, h60, precision: 2);
+
+        // 80px (the "CRITICS LOVE HER" fit) still passes comfortably.
+        var (h80, pass80) = ThumbnailBuilder.CheckMobileLegibility(80);
+        Assert.True(pass80);
+        Assert.Equal(14.6, h80, precision: 2);
 
         var (_, pass49) = ThumbnailBuilder.CheckMobileLegibility(49);
         Assert.False(pass49); // 8.94px < 9px — a smear on a phone.

@@ -89,6 +89,6 @@ public class PrepDegradationTests
         Assert.Contains("pickedBackgroundFailed", tail);
         var prep = program[..program.IndexOf("async Task<int> FinishPrepAsync", StringComparison.Ordinal)];
         Assert.Contains("PrepDegradation.Collect(trendReport, forcedArticleEmpty, forcedWikipediaEmpty", prep);
-        Assert.Contains("FinishPrepAsync(workDir, script, pooled, addToPool, trendContext, trendReport?.News, DateTime.Today, degradedSources)", prep);
+        Assert.Contains("FinishPrepAsync(workDir, script, pooled, addToPool, trendContext, trendReport?.News, DateTime.Today, degradedSources, shortFirst)", prep);
     }
 }

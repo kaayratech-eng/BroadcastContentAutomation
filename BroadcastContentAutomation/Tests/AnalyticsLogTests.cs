@@ -73,4 +73,108 @@ public class AnalyticsLogTests
             Directory.Delete(dir, recursive: true);
         }
     }
+
+    // ------------------------------------------------------------------
+    // Fix #7 pattern log: day-7 / day-14 snapshots stamped by the pull
+    // ------------------------------------------------------------------
+
+    private static VideoStats Stats(long views) => new(
+        Views: views, EstimatedMinutesWatched: 0, AverageViewDurationSeconds: 0,
+        AverageViewPercentage: 0, SubscribersGained: 0, SubscribersLost: 0,
+        Likes: 0, Comments: 0);
+
+    private static int UpdateStats(string dir, IReadOnlyDictionary<string, VideoStats> stats)
+        => AnalyticsLog.UpdateStatsAsync(dir, stats).GetAwaiter().GetResult();
+
+    [Fact]
+    public void UpdateStats_StampsDay7AndDay14Snapshots()
+    {
+        // Rows at age 8d and 15d stamp day-7 / day-14 on this pull; a
+        // 3-day-old row stamps neither. The stamp is the first pull at
+        // that age, not an exact-day reading.
+        var dir = TempDir("day7-14");
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            Append(dir, new AnalyticsEntry { VideoId = "aaaaaaaaaaa", Title = "Eight days old", Channel = "trendlinenow", Aspect = "landscape", PublishedAt = now.AddDays(-8), TitleFormulaType = "stakes" });
+            Append(dir, new AnalyticsEntry { VideoId = "bbbbbbbbbbb", Title = "Fifteen days old", Channel = "trendlinenow", Aspect = "landscape", PublishedAt = now.AddDays(-15), TitleFormulaType = "why-fact" });
+            Append(dir, new AnalyticsEntry { VideoId = "ccccccccccc", Title = "Three days old", Channel = "trendlinenow", Aspect = "landscape", PublishedAt = now.AddDays(-3), TitleFormulaType = "stat-led" });
+            var stats = new Dictionary<string, VideoStats>
+            {
+                ["aaaaaaaaaaa"] = Stats(80),
+                ["bbbbbbbbbbb"] = Stats(150),
+                ["ccccccccccc"] = Stats(30),
+            };
+            Assert.Equal(3, UpdateStats(dir, stats));
+            var loaded = Load(dir, _ => { });
+            var eight = loaded.Single(e => e.VideoId == "aaaaaaaaaaa");
+            Assert.Equal(80, eight.ViewsDay7);
+            Assert.Null(eight.ViewsDay14);
+            var fifteen = loaded.Single(e => e.VideoId == "bbbbbbbbbbb");
+            Assert.Equal(150, fifteen.ViewsDay7);
+            Assert.Equal(150, fifteen.ViewsDay14);
+            var three = loaded.Single(e => e.VideoId == "ccccccccccc");
+            Assert.Null(three.ViewsDay7);
+            Assert.Null(three.ViewsDay14);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void UpdateStats_DoesNotOverwriteStampedSnapshots()
+    {
+        // A stamped day-7 snapshot is history: a later pull with more
+        // views must not move it.
+        var dir = TempDir("day7-sticky");
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            Append(dir, new AnalyticsEntry { VideoId = "aaaaaaaaaaa", Title = "Old video", Channel = "trendlinenow", Aspect = "landscape", PublishedAt = now.AddDays(-10), TitleFormulaType = "stakes" });
+            UpdateStats(dir, new Dictionary<string, VideoStats> { ["aaaaaaaaaaa"] = Stats(100) });
+            UpdateStats(dir, new Dictionary<string, VideoStats> { ["aaaaaaaaaaa"] = Stats(250) });
+            var loaded = Load(dir, _ => { });
+            Assert.Equal(100, loaded.Single().ViewsDay7);
+            Assert.Equal(250, loaded.Single().Views);
+            Assert.Null(loaded.Single().ViewsDay14);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void RenderBrief_FormulaPatternLog_GroupsByType()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var entries = new List<AnalyticsEntry>
+        {
+            new() { VideoId = "aaaaaaaaaaa", Title = "Stakes video", Channel = "trendlinenow", Aspect = "landscape", PublishedAt = now.AddDays(-15), Views = 150, ViewsDay7 = 80, ViewsDay14 = 150, TitleFormulaType = "stakes" },
+            new() { VideoId = "bbbbbbbbbbb", Title = "Why video", Channel = "trendlinenow", Aspect = "landscape", PublishedAt = now.AddDays(-8), Views = 60, ViewsDay7 = 40, TitleFormulaType = "why-fact" },
+            new() { VideoId = "ccccccccccc", Title = "No formula video", Channel = "trendlinenow", Aspect = "landscape", PublishedAt = now.AddDays(-20), Views = 10 },
+        };
+        var ctx = new AnalyticsLog.BriefContext(now, 220, 30, 1, 0, [], 0, 0);
+        var brief = AnalyticsLog.RenderBrief(entries, ctx);
+        Assert.Contains("Title formula pattern log", brief);
+        Assert.Contains("**stakes**: 1 video(s), 150 views now", brief);
+        Assert.Contains("**why-fact**: 1 video(s), 60 views now", brief);
+        Assert.Contains("day 7: 80 views, day 14: 150 views", brief);
+        Assert.Contains("day 7: 40 views, day 14: —", brief);
+        Assert.DoesNotContain("No formula video", brief.Split("Title formula pattern log")[1]);
+    }
+
+    [Fact]
+    public void RenderBrief_NoFormulaTypes_NoPatternSection()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var entries = new List<AnalyticsEntry>
+        {
+            new() { VideoId = "aaaaaaaaaaa", Title = "Old video", Channel = "trendlinenow", Aspect = "landscape", PublishedAt = now.AddDays(-15), Views = 5 },
+        };
+        var ctx = new AnalyticsLog.BriefContext(now, 5, 1, 0, 0, [], 0, 0);
+        Assert.DoesNotContain("Title formula pattern log", AnalyticsLog.RenderBrief(entries, ctx));
+    }
 }

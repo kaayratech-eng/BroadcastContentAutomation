@@ -312,10 +312,72 @@ public class QualityGateTests
     public void PaceTooLongWarns()
     {
         var s = BaselineScript();
-        for (var i = 50; i < 65; i++)
+        // 25 added scenes (was 15): at the recalibrated ~189 wpm the old
+        // 15 still land under the 13-min bar, so the test needs more chars
+        // to stay over it. Baseline is ~8,220 chars; 25 x ~193 chars
+        // puts the total at ~13,050 chars ≈ 13.8 min.
+        for (var i = 50; i < 75; i++)
             s.Scenes.Add(new Scene { Narration = new string('y', 190) + $" {i}", ImagePrompt = "clean", ArtSource = "ovhcloud" });
         var f = QualityGate.CheckScript(s, Topic);
         Assert.Contains(f, x => x.Check == "pace" && x.Severity == QualitySeverity.Warning);
+    }
+
+    // ------------------------------------------------------------------
+    // SCRIPT — per-scene speech speed (Rishi 2026-11-28 pace verdict)
+    // ------------------------------------------------------------------
+
+    // 21 words; at 4.0s = 315 wpm, at 5.0s = 252 wpm, at 7.0s = 180 wpm.
+    const string SpeedNarration = "The star walked the red carpet slowly while cameras flashed and fans cheered loudly from behind the barriers all night long.";
+
+    [Fact]
+    public void SceneSpeed_Above260IsError()
+    {
+        var s = BaselineScript();
+        s.Scenes[5].Narration = SpeedNarration;
+        s.Scenes[5].DurationSeconds = 4.0;
+        var f = QualityGate.CheckScript(s, Topic);
+        Assert.Contains(f, x => x.Check == "scene-speed" && x.Severity == QualitySeverity.Error && x.Scene == "scene5");
+    }
+
+    [Fact]
+    public void SceneSpeed_Above230Warns()
+    {
+        var s = BaselineScript();
+        s.Scenes[5].Narration = SpeedNarration;
+        s.Scenes[5].DurationSeconds = 5.0;
+        var f = QualityGate.CheckScript(s, Topic);
+        Assert.Contains(f, x => x.Check == "scene-speed" && x.Severity == QualitySeverity.Warning && x.Scene == "scene5");
+    }
+
+    [Fact]
+    public void SceneSpeed_AtTargetPaceIsClean()
+    {
+        var s = BaselineScript();
+        s.Scenes[5].Narration = SpeedNarration;
+        s.Scenes[5].DurationSeconds = 7.0;
+        var f = QualityGate.CheckScript(s, Topic);
+        Assert.DoesNotContain(f, x => x.Check == "scene-speed");
+    }
+
+    [Fact]
+    public void SceneSpeed_NoDurationSkips()
+    {
+        // Pre-TTS scripts carry DurationSeconds = 0 — the guard must not
+        // fire on them, or every pre-TTS script gate would fail.
+        var f = QualityGate.CheckScript(BaselineScript(), Topic);
+        Assert.DoesNotContain(f, x => x.Check == "scene-speed");
+    }
+
+    [Fact]
+    public void SceneSpeed_BumperSkipped()
+    {
+        // The intro bumper is a title card, not story delivery.
+        var s = BaselineScript();
+        s.Scenes[0].Narration = SpeedNarration;
+        s.IntroText = SpeedNarration;
+        s.Scenes[0].DurationSeconds = 4.0;
+        var f = QualityGate.CheckScript(s, Topic);
+        Assert.DoesNotContain(f, x => x.Check == "scene-speed" && x.Scene == "scene0");
     }
 
     [Fact]
@@ -343,6 +405,100 @@ public class QualityGateTests
         s.Title = "you won't believe what happened next";
         var f = QualityGate.CheckScript(s, Topic);
         Assert.Contains(f, x => x.Check == "title-clickbait" && x.Severity == QualitySeverity.Warning);
+    }
+
+    // ------------------------------------------------------------------
+    // SCRIPT — title formula (fix #7, Rishi 2026-11-28): [star] +
+    // [event/stat] + [stakes or "Why" gap], 50-70 chars, name first,
+    // no emoji/hashtag/exclamation. Strict checks are Errors only when
+    // the pick ran (TitlePickApplied); older scripts only warn, so
+    // --check-quality never fails a live video for a pre-fix title.
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void TitleFormula_LengthOutsideBand_WarnsWhenPickNotApplied()
+    {
+        var s = BaselineScript();
+        s.Title = "Ukraine's Drones Strike Russian Ships in Libya";
+        Assert.Equal(46, s.Title.Length);
+        var f = QualityGate.CheckScript(s, Topic);
+        Assert.Contains(f, x => x.Check == "title-formula-length" && x.Severity == QualitySeverity.Warning);
+        Assert.DoesNotContain(f, x => x.Check == "title-formula-length" && x.Severity == QualitySeverity.Error);
+    }
+
+    [Fact]
+    public void TitleFormula_LengthGrossViolation_ErrorsWhenPickApplied()
+    {
+        var s = BaselineScript();
+        s.Title = "Ukraine Drones Hit Ships";
+        s.TitlePickApplied = true;
+        var f = QualityGate.CheckScript(s, Topic);
+        Assert.Contains(f, x => x.Check == "title-formula-length" && x.Severity == QualitySeverity.Error);
+    }
+
+    [Fact]
+    public void TitleFormula_NameFirst_ErrorsWhenPickApplied()
+    {
+        // Ariana's approved live title, as the formula would judge a NEW
+        // prep: 66 chars (in band) but the star's name is not first.
+        var s = BaselineScript();
+        s.Title = "Focker-in-Law Got 32% — But Critics Say Ariana Grande Steals It";
+        s.TitlePickApplied = true;
+        var f = QualityGate.CheckScript(s, "Ariana Grande Focker-in-Law movie reviews");
+        Assert.Contains(f, x => x.Check == "title-formula-name" && x.Severity == QualitySeverity.Error);
+    }
+
+    [Fact]
+    public void TitleFormula_NameFirst_WarnsWhenPickNotApplied()
+    {
+        // Same title, pre-fix script: warning only — --check-quality
+        // must not fail a live video for a title written under the
+        // old rules.
+        var s = BaselineScript();
+        s.Title = "Focker-in-Law Got 32% — But Critics Say Ariana Grande Steals It";
+        var f = QualityGate.CheckScript(s, "Ariana Grande Focker-in-Law movie reviews");
+        Assert.Contains(f, x => x.Check == "title-formula-name" && x.Severity == QualitySeverity.Warning);
+        Assert.DoesNotContain(f, x => x.Check == "title-formula-name" && x.Severity == QualitySeverity.Error);
+    }
+
+    [Fact]
+    public void TitleFormula_BannedChars_AreError()
+    {
+        var s = BaselineScript();
+        s.Title = "Ukraine's Drones Strike Russian Ships in Libya — Watch!";
+        var f = QualityGate.CheckScript(s, Topic);
+        Assert.Contains(f, x => x.Check == "title-formula-chars" && x.Severity == QualitySeverity.Error);
+    }
+
+    [Fact]
+    public void TitleFormula_AngleDiversity_Warns()
+    {
+        var s = BaselineScript();
+        s.TitleVariants =
+        [
+            "Ukraine's Drones Strike Russian Ships in Libya – What It Means",
+            "Ukraine's Drone Raid on Russian Ships in Libya Explained",
+            "Ukraine's Hidden Reach: Drones Strike Russian Ships in Libya",
+        ];
+        var f = QualityGate.CheckScript(s, Topic);
+        Assert.Contains(f, x => x.Check == "title-variants-angle" && x.Severity == QualitySeverity.Warning);
+    }
+
+    [Fact]
+    public void TitleFormula_ThreeAnglesPassClean()
+    {
+        var s = BaselineScript();
+        s.Title = "Taylor Swift's Vanity Fair Exposé: The Mastermind Unmasked";
+        s.TitlePickApplied = true;
+        s.TitleVariants =
+        [
+            "Taylor Swift's Vanity Fair Exposé: The Mastermind Unmasked",
+            "Why Taylor Swift's Vanity Fair Exposé Changes Everything",
+            "Taylor Swift's Exposé: 100 Interviews, One Mastermind",
+        ];
+        var f = QualityGate.CheckScript(s, "Taylor Swift Vanity Fair The Mastermind exposé");
+        Assert.DoesNotContain(f, x => x.Check.StartsWith("title-formula"));
+        Assert.DoesNotContain(f, x => x.Check.StartsWith("title-variants"));
     }
 
     [Fact]
@@ -531,7 +687,7 @@ public class QualityGateTests
         // prompt fixes hold (no prompt-text errors) and the scene 41
         // duplicate is gone.
         var script = LoadJob4Script();
-        var findings = QualityGate.CheckImagesBatch(Job4, script);
+        var findings = QualityGate.CheckImagesBatch(Job4, script, PassingRelevance());
 
         var errors = findings.Where(f => f.Severity == QualitySeverity.Error).ToList();
         Assert.Empty(errors.Where(f => f.Check == "image-discarded-leg"));
@@ -648,7 +804,7 @@ public class QualityGateTests
         script.Scenes[0].ArtSourceWidth = 3056;
         script.Scenes[0].ArtSourceHeight = 4592;
         script.Scenes[0].ArtCropAnchor = "centre";
-        var findings = QualityGate.CheckImagesBatch(Job4, script);
+        var findings = QualityGate.CheckImagesBatch(Job4, script, PassingRelevance());
         Assert.Contains(findings, f => f.Check == "square-head-crop"
             && f.Severity == QualitySeverity.Error && f.Scene == "scene0");
     }
@@ -660,7 +816,7 @@ public class QualityGateTests
         script.Scenes[0].ArtSourceWidth = 3056;
         script.Scenes[0].ArtSourceHeight = 4592;
         script.Scenes[0].ArtCropAnchor = "top";
-        var findings = QualityGate.CheckImagesBatch(Job4, script);
+        var findings = QualityGate.CheckImagesBatch(Job4, script, PassingRelevance());
         Assert.DoesNotContain(findings, f => f.Check == "square-head-crop");
     }
 
@@ -772,15 +928,15 @@ public class QualityGateTests
     {
         // 3/4 from passing legs (FLUX + Pexels) — no warning, even
         // though one scene is OVH filler.
-        var f = QualityGate.CheckImagesBatch(Job4, MixScript("cloudflare-flux", "cloudflare-flux", "pexels-stock", "ovhcloud"));
+        var f = QualityGate.CheckImagesBatch(Job4, MixScript("cloudflare-flux", "cloudflare-flux", "pexels-stock", "ovhcloud"), PassingRelevance());
         Assert.DoesNotContain(f, x => x.Check == "image-provider-mix");
         // pollinations-keyed counts as passing (same FLUX model): 2/4
         // is exactly half, not under half — no warning.
-        var f2 = QualityGate.CheckImagesBatch(Job4, MixScript("pollinations-keyed", "pollinations-keyed", "ovhcloud", "ovhcloud"));
+        var f2 = QualityGate.CheckImagesBatch(Job4, MixScript("pollinations-keyed", "pollinations-keyed", "ovhcloud", "ovhcloud"), PassingRelevance());
         Assert.DoesNotContain(f2, x => x.Check == "image-provider-mix");
         // wikimedia-commons counts as passing too (real freely-licensed
         // star photo, Rishi 2026-11-24): 2/4 is exactly half — no warning.
-        var f3 = QualityGate.CheckImagesBatch(Job4, MixScript("wikimedia-commons", "wikimedia-commons", "ovhcloud", "ovhcloud"));
+        var f3 = QualityGate.CheckImagesBatch(Job4, MixScript("wikimedia-commons", "wikimedia-commons", "ovhcloud", "ovhcloud"), PassingRelevance());
         Assert.DoesNotContain(f3, x => x.Check == "image-provider-mix");
     }
 
@@ -789,8 +945,386 @@ public class QualityGateTests
     {
         // 1/4 from passing legs — the primary leg under-delivered
         // (usually the FLUX daily quota running out mid-prep).
-        var f = QualityGate.CheckImagesBatch(Job4, MixScript("cloudflare-flux", "ovhcloud", "ovhcloud", "ovhcloud"));
+        var f = QualityGate.CheckImagesBatch(Job4, MixScript("cloudflare-flux", "ovhcloud", "ovhcloud", "ovhcloud"), PassingRelevance());
         Assert.Contains(f, x => x.Check == "image-provider-mix" && x.Severity == QualitySeverity.Warning);
+    }
+
+    // ------------------------------------------------------------------
+    // IMAGE — named-person art source (Kylie 2026-12-02)
+    // ------------------------------------------------------------------
+    // Several Kylie scenes show the WRONG people — FLUX illustrations
+    // of generic people and Pexels stock photos of random strangers —
+    // for scenes whose narration names a specific star. The gate: a
+    // scene whose narration names a person must show a VERIFIED photo
+    // of that person (Wikimedia Commons / manual).
+
+    const string KylieJob = "/home/hatch/workspace/BroadcastContentAutomation/work/trendlinenow/job-20261202-001629";
+
+    // The image-relevance gate (CheckImagesBatch step 7) shells out to
+    // the live Gemini judge for uncached scenes. Tests must never burn
+    // quota or write a cache file into the Job4 fixture — pass a fake
+    // judge that always passes, and a unique temp cache path. The fake
+    // judge also proves the batch wiring runs step 7 (it would throw
+    // if the step broke).
+    static RelevanceOptions PassingRelevance() => new(
+        Judge: (_, _, _) => new RelevanceVerdict(80, true, "test pass"),
+        CachePath: Path.Combine(Path.GetTempPath(), "qg-rel-" + Guid.NewGuid().ToString("N") + ".json"));
+
+    static VideoScript KylieScript(params (string Narration, string? ArtSource, string Kind)[] scenes)
+    {
+        var script = new VideoScript
+        {
+            Title = "Kylie Jenner — Timothée Chalamet Bailed on His Sister for Thanksgiving",
+            Description = "Test.",
+            Tags = ["kylie jenner", "timothee chalamet"],
+        };
+        for (var i = 0; i < scenes.Length; i++)
+        {
+            var (narration, artSource, kind) = scenes[i];
+            script.Scenes.Add(new Scene
+            {
+                Narration = narration,
+                ImagePrompt = "clean",
+                ArtSource = artSource,
+                SceneKind = kind,
+                // Distinct real art files per scene so the batch
+                // near-duplicate check has nothing to flag.
+                LandscapeImagePath = Path.Combine(Job4, $"scene{i:00}-art-square.jpg"),
+            });
+        }
+        return script;
+    }
+
+    [Fact]
+    public void NamedPersonArt_FluxOnKylieScene_IsError()
+    {
+        var f = QualityGate.CheckNamedPersonArt(KylieScript(
+            ("Kylie opened up on camera about the nickname.", "cloudflare-flux", "art")));
+        Assert.Single(f);
+        Assert.Equal("named-person-art-source", f[0].Check);
+        Assert.Equal(QualitySeverity.Error, f[0].Severity);
+        Assert.Equal("scene0", f[0].Scene);
+        Assert.Contains("kylie jenner", f[0].Message);
+        Assert.Contains("cloudflare-flux", f[0].Message);
+    }
+
+    [Fact]
+    public void NamedPersonArt_PexelsOnKylieScene_IsError()
+    {
+        var f = QualityGate.CheckNamedPersonArt(KylieScript(
+            ("Kylie and Chalamet have been dating since 2023.", "pexels-stock", "art")));
+        Assert.Single(f);
+        Assert.Equal("named-person-art-source", f[0].Check);
+        Assert.Equal(QualitySeverity.Error, f[0].Severity);
+        Assert.Contains("kylie jenner", f[0].Message);
+    }
+
+    [Fact]
+    public void NamedPersonArt_CommonsOnKylieScene_Passes()
+    {
+        var f = QualityGate.CheckNamedPersonArt(KylieScript(
+            ("On live television, Timothée Chalamet admitted he bailed.", "wikimedia-commons", "art")));
+        Assert.Empty(f);
+    }
+
+    [Fact]
+    public void NamedPersonArt_ManualOnKylieScene_Passes()
+    {
+        var f = QualityGate.CheckNamedPersonArt(KylieScript(
+            ("Kylie opened up on camera about the nickname.", "manual", "art")));
+        Assert.Empty(f);
+    }
+
+    [Fact]
+    public void NamedPersonArt_NoPersonScene_Passes()
+    {
+        // Pronouns only — no person is named, so FLUX art is allowed.
+        var f = QualityGate.CheckNamedPersonArt(KylieScript(
+            ("He said he was trying to make everyone happy.", "cloudflare-flux", "art")));
+        Assert.Empty(f);
+    }
+
+    [Fact]
+    public void NamedPersonArt_VisualScene_Exempt()
+    {
+        // A chart/table scene depicts no person even when its narration
+        // names one.
+        var f = QualityGate.CheckNamedPersonArt(KylieScript(
+            ("Kylie has 381 million followers.", "remotion-visual", "visual")));
+        Assert.Empty(f);
+    }
+
+    [Fact]
+    public void NamedPersonArt_MissingArtSource_IsError()
+    {
+        var f = QualityGate.CheckNamedPersonArt(KylieScript(
+            ("Kylie opened up on camera about the nickname.", null, "art")));
+        Assert.Single(f);
+        Assert.Contains("missing", f[0].Message);
+    }
+
+    [Fact]
+    public void NamedPersonArt_ChalametLastName_Matches()
+    {
+        // A title person's last name matches when it is not a common word.
+        var f = QualityGate.CheckNamedPersonArt(KylieScript(
+            ("Chalamet confirmed it on live television.", "pexels-stock", "art")));
+        Assert.Single(f);
+        Assert.Contains("timothee chalamet", f[0].Message);
+    }
+
+    [Fact]
+    public void NamedPersonArt_SwiftLastName_NotMatchedAsCommonWord()
+    {
+        // "swift" as an ordinary adjective must NOT flag a Taylor Swift
+        // scene — the surname is a common word.
+        var script = new VideoScript
+        {
+            Title = "Taylor Swift Announces a New Album",
+            Description = "Test.",
+            Tags = ["taylor swift"],
+        };
+        script.Scenes.Add(new Scene
+        {
+            Narration = "A swift response followed the announcement.",
+            ImagePrompt = "clean",
+            ArtSource = "pexels-stock",
+            SceneKind = "art",
+        });
+        Assert.Empty(QualityGate.CheckNamedPersonArt(script));
+    }
+
+    [Fact]
+    public void NamedPersonArt_RankedStarFirstName_Matches()
+    {
+        // Kendall Jenner is a ranked star — her first name alone matches.
+        var f = QualityGate.CheckNamedPersonArt(KylieScript(
+            ("Kendall is in a relationship with Elordi.", "pexels-stock", "art")));
+        Assert.Single(f);
+        Assert.Contains("kendall jenner", f[0].Message);
+    }
+
+    [Fact]
+    public void NamedPersonArt_RankedStarLastName_NeverMatches()
+    {
+        // Chris Brown is a ranked star, but his last name alone must
+        // never match — "Brown" is a common word. Only his full name
+        // or first name ("Chris") counts.
+        var f = QualityGate.CheckNamedPersonArt(KylieScript(
+            ("She wore a brown dress to the event.", "pexels-stock", "art")));
+        Assert.Empty(f);
+    }
+
+    [Fact]
+    public void NamedPersonArt_RankedStarFullName_Matches()
+    {
+        var f = QualityGate.CheckNamedPersonArt(KylieScript(
+            ("Chris Brown attended the party last night.", "pexels-stock", "art")));
+        Assert.Single(f);
+        Assert.Contains("chris brown", f[0].Message);
+    }
+
+    [Fact]
+    public void NamedPersonArt_KylieRealScript_FlagsWrongPersonArt()
+    {
+        // The real Kylie job, FROZEN at its defective state: the live
+        // script.json was rewritten by the Kylie rebuild (Dec 2 23:24
+        // EST) with verified art, so it no longer exhibits the defects
+        // — this fixture (~/workspace/tmp/kylie-script-defective.json,
+        // a copy of the job's script.json.pre-expert-repair) is the
+        // pre-rebuild script. The gate must catch its wrong-person
+        // scenes — FLUX scenes 2/14/18 and Pexels scenes 42/55 — and
+        // must NOT flag the verified Commons scene 0, the no-name FLUX
+        // scene 4, or the FLUX scene 24 (which names nobody, "two
+        // juggernauts"). The count (5) must match the Python mirror
+        // exactly — the two implementations are kept in sync.
+        var script = JsonSerializer.Deserialize<VideoScript>(
+            File.ReadAllText("/home/hatch/workspace/tmp/kylie-script-defective.json"))!;
+        var findings = QualityGate.CheckNamedPersonArt(script);
+        var flagged = findings.Select(f => f.Scene).ToHashSet();
+        foreach (var scene in new[] { "scene2", "scene14", "scene18", "scene42", "scene55" })
+            Assert.Contains(scene, flagged);
+        foreach (var scene in new[] { "scene0", "scene4", "scene24" })
+            Assert.DoesNotContain(scene, flagged);
+        Assert.Equal(5, findings.Count);
+    }
+
+    [Fact]
+    public void NamedPersonArt_BatchCheck_FlagsKylieScenes()
+    {
+        // The gate runs inside CheckImagesBatch (step 6), so a prep
+        // with FLUX/Pexels art on Kylie-naming scenes fails there too.
+        var script = KylieScript(
+            ("Kylie opened up on camera about the nickname.", "cloudflare-flux", "art"),
+            ("Kylie and Chalamet have been dating since 2023.", "pexels-stock", "art"),
+            ("On live television, Timothée Chalamet admitted he bailed.", "wikimedia-commons", "art"),
+            ("He said he was trying to make everyone happy.", "cloudflare-flux", "art"));
+        var findings = QualityGate.CheckImagesBatch(Job4, script, PassingRelevance());
+        var named = findings.Where(f => f.Check == "named-person-art-source").ToList();
+        Assert.Equal(2, named.Count);
+        Assert.All(named, f => Assert.Equal(QualitySeverity.Error, f.Severity));
+        Assert.Contains(named, f => f.Scene == "scene0");
+        Assert.Contains(named, f => f.Scene == "scene1");
+    }
+
+    // ------------------------------------------------------------------
+    // IMAGE — relevance (Rishi 2026-12-02)
+    // ------------------------------------------------------------------
+    // Every scene's image must be relevant to its narration and at
+    // least meet the storyline. Thresholds (calibrated live on the
+    // Kylie frames, see QualityGate.CheckImageRelevance): score < 40
+    // -> Error, 40-59 -> Warning, >= 60 -> pass. The judge is a fake
+    // here (the live Gemini verdicts are proven by the Python live
+    // test + the calibration run); these tests prove the gating, the
+    // cache, and the batch wiring.
+
+    static RelevanceOptions FakeRelevance(int score, string reason = "test verdict") => new(
+        Judge: (_, _, _) => new RelevanceVerdict(score, score >= 60, reason),
+        CachePath: Path.Combine(Path.GetTempPath(), "qg-rel-" + Guid.NewGuid().ToString("N") + ".json"));
+
+    [Fact]
+    public void ImageRelevance_LowScore_IsError()
+    {
+        var f = QualityGate.CheckImageRelevance(Job4, KylieScript(
+            ("Traffic was five and a half hours.", "pexels-stock", "art")),
+            FakeRelevance(10, "a phone, not traffic"));
+        Assert.Single(f);
+        Assert.Equal("image-relevance", f[0].Check);
+        Assert.Equal(QualitySeverity.Error, f[0].Severity);
+        Assert.Equal("scene0", f[0].Scene);
+        Assert.Contains("10/100", f[0].Message);
+        Assert.Contains("a phone, not traffic", f[0].Message);
+    }
+
+    [Fact]
+    public void ImageRelevance_BorderlineScore_IsWarning()
+    {
+        var f = QualityGate.CheckImageRelevance(Job4, KylieScript(
+            ("He spent the holiday with his girlfriend.", "pexels-stock", "art")),
+            FakeRelevance(45, "loosely related"));
+        Assert.Single(f);
+        Assert.Equal("image-relevance", f[0].Check);
+        Assert.Equal(QualitySeverity.Warning, f[0].Severity);
+    }
+
+    [Fact]
+    public void ImageRelevance_HighScore_Passes()
+    {
+        var f = QualityGate.CheckImageRelevance(Job4, KylieScript(
+            ("Kylie Jenner spent Thanksgiving with Chalamet.", "wikimedia-commons", "art")),
+            FakeRelevance(75, "shows Kylie"));
+        Assert.Empty(f);
+    }
+
+    [Fact]
+    public void ImageRelevance_VisualScene_Skipped()
+    {
+        // A Remotion chart/table has no image to judge — the judge
+        // must not be called for it.
+        var calls = 0;
+        var opts = new RelevanceOptions(
+            Judge: (_, _, _) => { calls++; return new RelevanceVerdict(10, false, "must not be called"); },
+            CachePath: Path.Combine(Path.GetTempPath(), "qg-rel-" + Guid.NewGuid().ToString("N") + ".json"));
+        var f = QualityGate.CheckImageRelevance(Job4, KylieScript(
+            ("Kylie has 381 million followers.", "remotion-visual", "visual")), opts);
+        Assert.Empty(f);
+        Assert.Equal(0, calls);
+    }
+
+    [Fact]
+    public void ImageRelevance_JudgeUnavailable_Warns()
+    {
+        // The judge API is down: fail OPEN with a warning, never block
+        // the video on an infrastructure failure.
+        var opts = new RelevanceOptions(
+            Judge: (_, _, _) => null,
+            CachePath: Path.Combine(Path.GetTempPath(), "qg-rel-" + Guid.NewGuid().ToString("N") + ".json"));
+        var f = QualityGate.CheckImageRelevance(Job4, KylieScript(
+            ("Traffic was five and a half hours.", "pexels-stock", "art")), opts);
+        Assert.Single(f);
+        Assert.Equal("image-relevance-unavailable", f[0].Check);
+        Assert.Equal(QualitySeverity.Warning, f[0].Severity);
+    }
+
+    [Fact]
+    public void ImageRelevance_CacheReused()
+    {
+        // A second run with the same image + narration must not call
+        // the judge again — the cache is what keeps the finish backstop
+        // (and re-runs) from burning 57 more API calls.
+        var calls = 0;
+        var cachePath = Path.Combine(Path.GetTempPath(), "qg-rel-" + Guid.NewGuid().ToString("N") + ".json");
+        var opts = new RelevanceOptions(
+            Judge: (_, _, _) => { calls++; return new RelevanceVerdict(10, false, "a phone, not traffic"); },
+            CachePath: cachePath);
+        var script = KylieScript(
+            ("Traffic was five and a half hours.", "pexels-stock", "art"));
+        var f1 = QualityGate.CheckImageRelevance(Job4, script, opts);
+        Assert.Equal(1, calls);
+        Assert.Single(f1);
+        var f2 = QualityGate.CheckImageRelevance(Job4, script, opts);
+        Assert.Equal(1, calls);
+        Assert.Single(f2);
+        Assert.True(File.Exists(cachePath));
+    }
+
+    [Fact]
+    public void ImageRelevance_CacheInvalidatedWhenImageChanges()
+    {
+        // Swapping the art file must re-judge the scene — a stale
+        // verdict for a new image would be worse than no verdict.
+        // (Uses a temp job dir with two distinct art files.)
+        var tmp = Path.Combine(Path.GetTempPath(), "qg-rel-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var artA = Path.Combine(tmp, "a.png");
+            var artB = Path.Combine(tmp, "b.png");
+            File.WriteAllBytes(artA, new byte[] { 1, 2, 3 });
+            File.WriteAllBytes(artB, new byte[] { 4, 5, 6 });
+            var calls = 0;
+            var cachePath = Path.Combine(tmp, "relevance-cache.json");
+            var opts = new RelevanceOptions(
+                Judge: (_, _, _) => { calls++; return new RelevanceVerdict(10, false, "test"); },
+                CachePath: cachePath);
+            var script = new VideoScript
+            {
+                Title = "Kylie Jenner — Timothée Chalamet Bailed on His Sister for Thanksgiving",
+                Description = "Test.",
+                Tags = ["kylie jenner"],
+            };
+            script.Scenes.Add(new Scene
+            {
+                Narration = "Traffic was five and a half hours.",
+                ImagePrompt = "clean",
+                ArtSource = "pexels-stock",
+                SceneKind = "art",
+                LandscapeImagePath = artA,
+            });
+            QualityGate.CheckImageRelevance(tmp, script, opts);
+            Assert.Equal(1, calls);
+            script.Scenes[0].LandscapeImagePath = artB;
+            QualityGate.CheckImageRelevance(tmp, script, opts);
+            Assert.Equal(2, calls);
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ImageRelevance_BatchCheck_FlagsLowScore()
+    {
+        // The gate runs inside CheckImagesBatch (step 7), so a prep
+        // with an irrelevant image fails there too.
+        var script = KylieScript(
+            ("Traffic was five and a half hours.", "pexels-stock", "art"));
+        var findings = QualityGate.CheckImagesBatch(Job4, script, FakeRelevance(10, "a phone, not traffic"));
+        var rel = findings.Where(f => f.Check == "image-relevance").ToList();
+        Assert.Single(rel);
+        Assert.Equal(QualitySeverity.Error, rel[0].Severity);
+        Assert.Equal("scene0", rel[0].Scene);
     }
 
     // ------------------------------------------------------------------
@@ -1051,8 +1585,8 @@ public class QualityGateTests
         var script = new VideoScript
         {
             Title = "Ukraine's Drones Strike Russian Ships in Libya – What It Means",
-            Description = "Ukraine's drones struck Russian warships off Libya. We break down what happened, why it matters, and what happens next. Watch more at youtube.com/@spotlightnowofficial — new video daily.",
-            Tags = ["ukraine", "russia", "drones", "libya", "news", "trending"],
+            Description = "Ukraine's drones struck Russian warships off Libya. We break down what happened, why it matters, and what happens next. Watch more at youtube.com/@spotlightnowofficial — new video daily.\n#SpotlightNow #Ukraine #Drones #RussianShips #Libya #BlackSea #news #trending\nThis video breaks down the strike, why it matters, and what happens next.",
+            Tags = ["ukraine", "russia", "drones", "libya", "news", "trending", "spotlight now", "bollywood", "hollywood", "celebrity news"],
             BriefScenes =
             [
                 new Scene { Narration = "Ukraine's drones struck Russian warships 1,500 km from its borders, marking a new reach for the conflict." },
@@ -1090,6 +1624,18 @@ public class QualityGateTests
         // stripped before judging the final character.
         var s = CraftBaselineScript();
         s.Scenes[3].Narration = "Moscow denied any warships were damaged, but analysts matched the burn marks to the vessels in port days earlier, calling it “a clear hit.”";
+        var f = Craft(s);
+        Assert.DoesNotContain(f, x => x.Check == "sentence-complete");
+    }
+
+    [Fact]
+    public void SentenceCompleteAllowsTrailingRightSingleQuote()
+    {
+        // Kim Dec 3 scenes 33/34 end "…‘Everyone will destroy me for this one.’" —
+        // the right single quote (U+2019) is a trailing closer and must be
+        // stripped before judging the final character, same as ” above.
+        var s = CraftBaselineScript();
+        s.Scenes[3].Narration = "On Harper's Bazaar's The Good Buy podcast, Kim said her dream archival buy is Princess Diana's black revenge dress. Her own words were blunt: ‘Everyone will destroy me for this one.’";
         var f = Craft(s);
         Assert.DoesNotContain(f, x => x.Check == "sentence-complete");
     }
@@ -1283,21 +1829,21 @@ public class QualityGateTests
     }
 
     [Fact]
-    public void DescriptionKeywordsWarns()
+    public void DescriptionKeywordsIsError()
     {
         var s = CraftBaselineScript();
         s.Description = "A big story broke today. We break down what happened and why it matters, with new videos every single day.";
         var f = Craft(s);
-        Assert.Contains(f, x => x.Check == "description-keywords" && x.Severity == QualitySeverity.Warning);
+        Assert.Contains(f, x => x.Check == "description-keywords" && x.Severity == QualitySeverity.Error);
     }
 
     [Fact]
-    public void TagCoverageWarns()
+    public void TagCoverageIsError()
     {
         var s = CraftBaselineScript();
-        s.Tags = ["news", "trending", "daily", "world"];
+        s.Tags = ["news", "trending", "daily", "world", "spotlight now", "bollywood", "hollywood", "celebrity news"];
         var f = Craft(s);
-        Assert.Contains(f, x => x.Check == "tag-coverage" && x.Severity == QualitySeverity.Warning);
+        Assert.Contains(f, x => x.Check == "tag-coverage" && x.Severity == QualitySeverity.Error);
     }
 
     [Fact]
@@ -1311,6 +1857,118 @@ public class QualityGateTests
     }
 
     // ------------------------------------------------------------------
+    // SEO fixes 2026-12-01: star-phrase keywords, hashtag line,
+    // BaseTags presence (Fix 1, Fix 2, Fix 3 of the SEO point).
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void TopicKeywords_IncludesStarFullNameAsPhrase()
+    {
+        // "selena gomez" as ONE keyword, alongside the single words.
+        var keywords = QualityGate.TopicKeywords("Selena Gomez's $1.2M Case Dropped — Her Show Returns Dec 8");
+        Assert.Contains("selena gomez", keywords);
+        Assert.Contains("selena", keywords);
+        Assert.Contains("gomez", keywords);
+        Assert.Contains("dropped", keywords);
+    }
+
+    [Fact]
+    public void TopicKeywords_UnrankedNamePhraseFromTopic()
+    {
+        // No ranked star: the topic's leading capitalised name phrase.
+        var keywords = QualityGate.TopicKeywords("Greta Thunberg arrested at climate protest in Berlin");
+        Assert.Contains("greta thunberg", keywords);
+    }
+
+    [Fact]
+    public void TopicKeywords_NoPhraseWithoutTwoWordName()
+    {
+        // "Ukraine drones ..." has no two-word leading name — every
+        // keyword stays a single word.
+        var keywords = QualityGate.TopicKeywords("Ukraine drones strike Russian ships Libya");
+        Assert.DoesNotContain(keywords, k => k.Contains(' '));
+    }
+
+    [Fact]
+    public void HashtagLine_FewHashtagsWarns_PrePick_ErrorsAfterPick()
+    {
+        // 3 hashtags on line 2 (<7): Warn before the title pick ran,
+        // Error once it did — the same strictness pattern as the
+        // title-formula checks.
+        var s = CraftBaselineScript();
+        s.Description = "Ukraine's drones struck Russian warships off Libya.\n#SpotlightNow #Ukraine #Drones\nMore to come.";
+        var f = Craft(s);
+        Assert.Contains(f, x => x.Check == "description-hashtags" && x.Severity == QualitySeverity.Warning);
+        Assert.DoesNotContain(f, x => x.Check == "description-hashtags" && x.Severity == QualitySeverity.Error);
+
+        var s2 = CraftBaselineScript();
+        s2.TitlePickApplied = true;
+        s2.Description = s.Description;
+        var f2 = Craft(s2);
+        Assert.Contains(f2, x => x.Check == "description-hashtags" && x.Severity == QualitySeverity.Error);
+    }
+
+    [Fact]
+    public void HashtagLine_WrongFirstTagWarns()
+    {
+        var s = CraftBaselineScript();
+        s.Description = "Ukraine's drones struck Russian warships off Libya.\n#Ukraine #Drones #RussianShips #Libya #BlackSea #news #trending #world\nMore to come.";
+        var f = Craft(s);
+        Assert.Contains(f, x => x.Check == "description-hashtags" && x.Severity == QualitySeverity.Warning);
+    }
+
+    [Fact]
+    public void HashtagLine_TooFewTopicHashtagsWarns()
+    {
+        // 8 hashtags, channel first, but only #Ukraine carries a topic
+        // word — the line must name the story (>=3 topic hashtags).
+        var s = CraftBaselineScript();
+        s.Description = "Ukraine's drones struck Russian warships off Libya.\n#SpotlightNow #Ukraine #news #trending #world #daily #video #watch\nMore to come.";
+        var f = Craft(s);
+        Assert.Contains(f, x => x.Check == "description-hashtags" && x.Severity == QualitySeverity.Warning);
+    }
+
+    [Fact]
+    public void HashtagLine_CompliantLinePasses()
+    {
+        // The craft baseline's own line 2 (8 hashtags, channel first,
+        // 4 topic hashtags) passes cleanly — see CraftBaselinePassesClean.
+        var f = Craft(CraftBaselineScript());
+        Assert.DoesNotContain(f, x => x.Check == "description-hashtags");
+    }
+
+    [Fact]
+    public void HashtagAndBaseTags_SkippedWhenNoTopic()
+    {
+        // --check-quality passes topic: null — the SEO checks skip
+        // cleanly instead of failing jobs that lack a topic.
+        var s = CraftBaselineScript();
+        s.Description = "A story with no hashtag line at all.";
+        s.Tags = ["news", "trending"];
+        var f = Craft(s, topic: null);
+        Assert.DoesNotContain(f, x => x.Check == "description-hashtags");
+        Assert.DoesNotContain(f, x => x.Check == "base-tags");
+        Assert.DoesNotContain(f, x => x.Check == "description-keywords");
+        Assert.DoesNotContain(f, x => x.Check == "tag-coverage");
+    }
+
+    [Fact]
+    public void BaseTagsMissingIsError()
+    {
+        var s = CraftBaselineScript();
+        s.Tags = ["ukraine", "russia", "drones", "libya", "news", "trending"];
+        var f = Craft(s);
+        Assert.Contains(f, x => x.Check == "base-tags" && x.Severity == QualitySeverity.Error);
+    }
+
+    [Fact]
+    public void BaseTagsPresentPasses()
+    {
+        var f = Craft(CraftBaselineScript());
+        Assert.DoesNotContain(f, x => x.Check == "base-tags");
+    }
+
+    // ------------------------------------------------------------------
     // SCRIPT — craft on the two approved real scripts (calibration)
     // ------------------------------------------------------------------
 
@@ -1321,12 +1979,19 @@ public class QualityGateTests
         JsonSerializer.Deserialize<VideoScript>(File.ReadAllText(Path.Combine(job, "script.json")))!;
 
     [Fact]
-    public void Cop31CraftHasNoErrors()
+    public void Cop31CraftOnlyBaseTagsError()
     {
         // Calibration 2026-11-24: COP31 gains 0 new findings from the
-        // craft gate — it is the clean approved script.
+        // craft gate — it is the clean approved script. Updated
+        // 2026-12-01 (Fix 1 + Fix 2 of the SEO point): the stored tags
+        // predate the BaseTags gate and carry none of the 4 brand tags,
+        // so the gate's ONLY error is now base-tags — everything else
+        // still passes (description keywords, tag coverage, hashtag
+        // line is a pre-pick Warn, not an Error).
         var f = Craft(LoadJobScript(JobCop31), "COP31 climate deal collapse");
-        Assert.False(HasError(f), string.Join("; ", f.Where(x => x.Severity == QualitySeverity.Error).Select(x => x.ToString())));
+        var errors = f.Where(x => x.Severity == QualitySeverity.Error).ToList();
+        Assert.Single(errors);
+        Assert.Equal("base-tags", errors[0].Check);
     }
 
     [Fact]
@@ -1340,7 +2005,11 @@ public class QualityGateTests
         var f = Craft(LoadJobScript(JobBisleri), "Bisleri water unsafe Kerala bottle checks");
         var errors = f.Where(x => x.Severity == QualitySeverity.Error).ToList();
         Assert.Equal(5, errors.Count(x => x.Check == "near-duplicate-scene"));
-        Assert.DoesNotContain(errors, x => x.Check != "near-duplicate-scene");
+        Assert.DoesNotContain(errors, x => x.Check != "near-duplicate-scene" && x.Check != "base-tags");
+        // Updated 2026-12-01 (Fix 1 + Fix 2 of the SEO point): the
+        // stored tags predate the BaseTags gate, so base-tags is the one
+        // additional error on this approved script.
+        Assert.Contains(errors, x => x.Check == "base-tags");
         Assert.Contains(errors, x => x.Message.Contains("Scenes 13 and 27"));
     }
 
